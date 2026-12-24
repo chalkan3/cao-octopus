@@ -20,7 +20,7 @@ from cli_agent_orchestrator.plugins import CaoPlugin
 from . import errors
 from .db import db
 from .repository import Repository
-from .session import resolve_session_incarnation
+from .session import INCARNATION_RE, resolve_session_incarnation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +43,19 @@ SESSION_SCOPED_TOOLS = {
     "octopus_analytics_diff",
 }
 
+EXPLICIT_SESSION_TOOLS = {
+    "octopus_plan_get",
+    "octopus_plan_upsert",
+    "octopus_task_list",
+    "octopus_task_get",
+    "octopus_task_create",
+    "octopus_task_claim",
+    "octopus_task_renew",
+    "octopus_task_transition",
+    "octopus_task_history",
+    "octopus_session_timeline",
+}
+
 _TERMINAL_ID_RE = re.compile(r"^[0-9a-f]{8}$")
 
 ToolHandler = Callable[[Repository, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -55,7 +68,7 @@ class OctopusPlugin(CaoPlugin):
     def on_mcp_server(self, mcp) -> None:
         @mcp.tool()
         async def octopus_status() -> dict[str, object]:
-            """Read Octopus health and queue counts for the authenticated CAO session."""
+            """Read Octopus health and return this CAO session's delegation key."""
             return await self._guarded("octopus_status", self._status, {})
 
         @mcp.tool()
@@ -100,12 +113,17 @@ class OctopusPlugin(CaoPlugin):
             )
 
         @mcp.tool()
-        async def octopus_plan_get(id: str) -> dict[str, object]:
-            """Read a plan by id inside the authenticated orchestrator session."""
-            return await self._guarded("octopus_plan_get", self._plan_get, {"id": id})
+        async def octopus_plan_get(id: str, session_id: str) -> dict[str, object]:
+            """Read a plan by id and the session capability shared by its orchestrator."""
+            return await self._guarded(
+                "octopus_plan_get",
+                self._plan_get,
+                {"id": id, "session_id": session_id},
+            )
 
         @mcp.tool()
         async def octopus_plan_upsert(
+            session_id: str,
             plan_id: str,
             run_id: str | None,
             expected_version: int,
@@ -114,11 +132,12 @@ class OctopusPlugin(CaoPlugin):
             resolved_inputs: Any,
             content_hash: str,
         ) -> dict[str, object]:
-            """Create or compare-and-swap update an Octopus plan."""
+            """Create or update a plan using its orchestrator session capability."""
             return await self._guarded(
                 "octopus_plan_upsert",
                 self._plan_upsert,
                 {
+                    "session_id": session_id,
                     "plan_id": plan_id,
                     "run_id": run_id,
                     "expected_version": expected_version,
@@ -130,30 +149,42 @@ class OctopusPlugin(CaoPlugin):
             )
 
         @mcp.tool()
-        async def octopus_task_list(limit: int = 100) -> dict[str, Any]:
-            """List tasks belonging to the authenticated orchestrator session."""
+        async def octopus_task_list(
+            session_id: str, limit: int = 100
+        ) -> dict[str, Any]:
+            """List tasks using the session capability shared by their orchestrator."""
             return await self._guarded(
-                "octopus_task_list", self._task_list, {"limit": limit}
+                "octopus_task_list",
+                self._task_list,
+                {"session_id": session_id, "limit": limit},
             )
 
         @mcp.tool()
-        async def octopus_task_get(id: str) -> dict[str, object]:
-            """Read a task id only within the authenticated orchestrator session."""
-            return await self._guarded("octopus_task_get", self._task_get, {"id": id})
+        async def octopus_task_get(
+            id: str, session_id: str
+        ) -> dict[str, object]:
+            """Read a task with its orchestrator-provided session capability."""
+            return await self._guarded(
+                "octopus_task_get",
+                self._task_get,
+                {"id": id, "session_id": session_id},
+            )
 
         @mcp.tool()
         async def octopus_task_create(
+            session_id: str,
             task_id: str,
             plan_id: str,
             content_hash: str,
             payload: dict[str, Any],
             parent_task_id: str | None = None,
         ) -> dict[str, object]:
-            """Create a task linked to a plan and optional parent in this session."""
+            """Create a task under the orchestrator session capability provided."""
             return await self._guarded(
                 "octopus_task_create",
                 self._task_create,
                 {
+                    "session_id": session_id,
                     "task_id": task_id,
                     "plan_id": plan_id,
                     "content_hash": content_hash,
@@ -164,17 +195,19 @@ class OctopusPlugin(CaoPlugin):
 
         @mcp.tool()
         async def octopus_task_claim(
+            session_id: str,
             task_id: str,
             owner: str,
             observed_status: str,
             observed_hash: str,
             new_hash: str,
         ) -> dict[str, object]:
-            """Claim an eligible task with hash compare and swap."""
+            """Claim a task in the orchestrator session provided."""
             return await self._guarded(
                 "octopus_task_claim",
                 self._task_claim,
                 {
+                    "session_id": session_id,
                     "task_id": task_id,
                     "owner": owner,
                     "observed_status": observed_status,
@@ -185,13 +218,18 @@ class OctopusPlugin(CaoPlugin):
 
         @mcp.tool()
         async def octopus_task_renew(
-            task_id: str, owner: str, content_hash: str, renewal_id: str
+            session_id: str,
+            task_id: str,
+            owner: str,
+            content_hash: str,
+            renewal_id: str,
         ) -> dict[str, object]:
-            """Renew a lease; reuse renewal_id only when retrying this operation."""
+            """Renew a lease in the provided session; reuse renewal_id for retries."""
             return await self._guarded(
                 "octopus_task_renew",
                 self._task_renew,
                 {
+                    "session_id": session_id,
                     "task_id": task_id,
                     "owner": owner,
                     "content_hash": content_hash,
@@ -201,6 +239,7 @@ class OctopusPlugin(CaoPlugin):
 
         @mcp.tool()
         async def octopus_task_transition(
+            session_id: str,
             task_id: str,
             owner: str,
             observed_hash: str,
@@ -208,11 +247,12 @@ class OctopusPlugin(CaoPlugin):
             success: bool,
             error: str,
         ) -> dict[str, object]:
-            """Complete or fail a leased task."""
+            """Complete or fail a leased task in the provided session."""
             return await self._guarded(
                 "octopus_task_transition",
                 self._task_transition,
                 {
+                    "session_id": session_id,
                     "task_id": task_id,
                     "owner": owner,
                     "observed_hash": observed_hash,
@@ -224,21 +264,21 @@ class OctopusPlugin(CaoPlugin):
 
         @mcp.tool()
         async def octopus_task_history(
-            task_id: str, limit: int = 100
+            session_id: str, task_id: str, limit: int = 100
         ) -> dict[str, object]:
-            """Read the full lifecycle history of a task: creation, claims, renewals, and transitions."""
+            """Read task history using the orchestrator-provided session capability."""
             return await self._guarded(
                 "octopus_task_history",
                 self._task_history,
-                {"task_id": task_id, "limit": limit},
+                {"session_id": session_id, "task_id": task_id, "limit": limit},
             )
 
         @mcp.tool()
         async def octopus_session_timeline(
-            limit: int = 100, status: str | None = None
+            session_id: str, limit: int = 100, status: str | None = None
         ) -> dict[str, object]:
-            """Read a timeline of all tasks in the current session ordered by creation time."""
-            arguments: dict[str, object] = {"limit": limit}
+            """Read a task timeline for the orchestrator session provided."""
+            arguments: dict[str, object] = {"session_id": session_id, "limit": limit}
             if status is not None:
                 arguments["status"] = status
             return await self._guarded(
@@ -261,7 +301,7 @@ class OctopusPlugin(CaoPlugin):
         handler: ToolHandler | SimpleToolHandler,
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
-        """Resolve session, validate timeout, then run the handler."""
+        """Resolve caller identity and use the supplied session capability."""
         try:
             timeout = float(os.environ.get("OCTOPUS_MCP_TIMEOUT_SECONDS", "15"))
         except (TypeError, ValueError):
@@ -281,6 +321,17 @@ class OctopusPlugin(CaoPlugin):
             except Exception:
                 _LOGGER.exception("Octopus tool %s failed", tool_name)
                 return errors.error("backend_error", "Octopus operation failed")
+
+        requested_session_id: Optional[str] = None
+        if tool_name in EXPLICIT_SESSION_TOOLS:
+            candidate = arguments.get("session_id")
+            if not isinstance(candidate, str) or not INCARNATION_RE.fullmatch(candidate):
+                return errors.error(
+                    "invalid_input",
+                    "session_id is required and must be the 32-character capability "
+                    "returned by the orchestrator",
+                )
+            requested_session_id = candidate
 
         terminal_id = os.environ.get("CAO_TERMINAL_ID", "")
         if not _TERMINAL_ID_RE.match(terminal_id):
@@ -321,7 +372,7 @@ class OctopusPlugin(CaoPlugin):
                 f"could not connect to Dolt/MySQL database: {exc}",
             )
 
-        repo = Repository(session_id)
+        repo = Repository(requested_session_id or session_id)
 
         try:
             result = await asyncio.wait_for(handler(repo, arguments), timeout=timeout)
@@ -334,6 +385,7 @@ class OctopusPlugin(CaoPlugin):
             )
         finally:
             await db.disconnect()
+        return result
 
     # ------------------------------------------------------------------ handlers
 

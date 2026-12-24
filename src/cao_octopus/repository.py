@@ -54,6 +54,7 @@ class Repository:
         if row is None:
             return None
         return {
+            "session_id": self.session,
             "plan_id": row["plan_id"],
             "run_id": row["run_id"],
             "version": row["version"],
@@ -138,6 +139,7 @@ class Repository:
 
                     result = {
                         "status": "ok",
+                        "session_id": self.session,
                         "plan_id": plan_id,
                         "version": expected_version + 1,
                     }
@@ -572,6 +574,7 @@ class Repository:
 
                     await cur.execute("COMMIT")
                     return {
+                        "session_id": self.session,
                         "task_id": task_id,
                         "status": new_status,
                         "content_hash": content_hash,
@@ -638,6 +641,7 @@ class Repository:
         events = events[:n]
 
         return {
+            "session_id": self.session,
             "task_id": task_id,
             "events": events,
             "event_count": len(events),
@@ -727,6 +731,7 @@ class Repository:
 
         return {
             "database_ready": True,
+            "session_id": self.session,
             "freshness_as_of": as_of,
             "freshness_cursor": {},
             "freshness_lag": {},

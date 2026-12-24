@@ -85,13 +85,14 @@ after installation or profile changes.
 Suggested instruction block to append:
 
 ```text
-For each work request, use Octopus tools for the session-scoped plan and task lifecycle. Read assigned task instructions with `octopus_task_get`; its JSON `payload` in Dolt is the durable execution source. Include complete worker instructions and expected results in the required object payload on `octopus_task_create`. Claim before work, renew while active, and transition with a useful summary. Child tasks must name a parent in the same plan and session. Do not create a separate task file as the source of truth. Preserve profile-specific restrictions: read-only profiles only inspect status/task payload and report to their caller. **Hard gate:** do not inspect or modify work artifacts, create files, or delegate until the plan and root task are confirmed stored and the root task is claimed. If a required Octopus call fails, stop immediately and report it; do not continue through another workflow. These instructions guide profiles but cannot technically enforce tool calls.
+For each work request, call `octopus_status` and retain its `session_id`. Pass that value to every plan/task tool. When using CAO `assign`, include the same `session_id` and task id in the worker's initial instructions; the worker must pass that session id to its Octopus calls. Treat `session_id` as a bearer capability and only share it with workers authorized for that orchestrator. Read assigned task instructions with `octopus_task_get`; its JSON `payload` in Dolt is the durable execution source. Include complete worker instructions and expected results in the required object payload on `octopus_task_create`. Claim before work, renew while active, and transition with a useful summary. Child tasks must name a parent in the same plan and session. Do not create a separate task file as the source of truth. Preserve profile-specific restrictions: read-only profiles only inspect status/task payload and report to their caller. **Hard gate:** do not inspect or modify work artifacts, create files, or delegate until the plan and root task are confirmed stored and the root task is claimed. If a required Octopus call fails, stop immediately and report it; do not continue through another workflow. These instructions guide profiles but cannot technically enforce tool calls.
 ```
 
 ## Exposed tools
 
-Each call resolves the CAO session from `CAO_TERMINAL_ID`, opens a
+Each call validates the active CAO terminal from `CAO_TERMINAL_ID`, opens a
 connection to Dolt, runs the requested operation, and closes the connection.
+`octopus_status` returns the session capability needed by the plan/task tools.
 
 - **Status:** `octopus_status` reports Octopus and Dolt health.
 - **Analytics:** `octopus_analytics_log` reads the bounded log;
@@ -145,13 +146,13 @@ operations not listed above are unavailable through this plugin.
 
 ### Session ownership
 
-Plan and task calls use the terminal identity injected by CAO. The plugin
-resolves the terminal through CAO's authenticated terminal API on every call
-and follows its verified `caller_id` chain to the root terminal's session
-incarnation. Child workers therefore share their caller's plan and task
-namespace; unrelated root sessions remain isolated. Missing or unverifiable
-terminal records cause the call to fail. A reused session name starts with its
-own plan and task namespace. The authoritative key is the composite
+The plugin validates the active terminal through CAO's API. `octopus_status`
+returns the root session's `session_id`; every plan/task call requires that
+value explicitly. It is a bearer capability: an orchestrator can pass it in a
+CAO `assign` message to authorize that worker, including when the worker is
+running under another CAO root. Independent sessions cannot access the data
+using task or plan names alone. Missing or invalid capabilities are rejected.
+A reused session name gets its own plan and task namespace. The authoritative key is the composite
 `(session_id, plan_id)` for plans and `(session_id, task_id)` for tasks; names
 alone never select data across sessions. Task creation also verifies that its
 plan and every ancestor task belong to that same session and plan. Task audit

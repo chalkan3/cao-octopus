@@ -255,29 +255,80 @@ def test_lifecycle_wrappers_route_to_guarded():
     mcp = FakeMCP()
     plugin.on_mcp_server(mcp)
 
+    session_id = "a" * 32
     calls = [
         ("octopus_analytics_asof", {"table": "runs", "selector": {"kind": "branch", "name": "main"}, "limit": 10}),
         ("octopus_analytics_diff", {"table": "runs", "from_ref": "main~1", "to_ref": "main", "limit": 20}),
-        ("octopus_plan_get", {"id": "p"}),
-        ("octopus_plan_upsert", {"plan_id": "p", "run_id": None, "expected_version": 0,
+        ("octopus_plan_get", {"id": "p", "session_id": session_id}),
+        ("octopus_plan_upsert", {"session_id": session_id, "plan_id": "p", "run_id": None, "expected_version": 0,
                                  "step_ids": ["s"], "recovery_policy": {},
                                  "resolved_inputs": {}, "content_hash": "h"}),
-        ("octopus_task_list", {"limit": 5}),
-        ("octopus_task_get", {"id": "t"}),
-        ("octopus_task_create", {"task_id": "t", "plan_id": "p", "content_hash": "h",
+        ("octopus_task_list", {"session_id": session_id, "limit": 5}),
+        ("octopus_task_get", {"id": "t", "session_id": session_id}),
+        ("octopus_task_create", {"session_id": session_id, "task_id": "t", "plan_id": "p", "content_hash": "h",
                                  "payload": {"instructions": "work"}, "parent_task_id": "root"}),
-        ("octopus_task_claim", {"task_id": "t", "owner": "o", "observed_status": "pending",
+        ("octopus_task_claim", {"session_id": session_id, "task_id": "t", "owner": "o", "observed_status": "pending",
                                 "observed_hash": "a", "new_hash": "b"}),
-        ("octopus_task_renew", {"task_id": "t", "owner": "o", "content_hash": "h", "renewal_id": "r"}),
-        ("octopus_task_transition", {"task_id": "t", "owner": "o", "observed_hash": "a",
+        ("octopus_task_renew", {"session_id": session_id, "task_id": "t", "owner": "o", "content_hash": "h", "renewal_id": "r"}),
+        ("octopus_task_transition", {"session_id": session_id, "task_id": "t", "owner": "o", "observed_hash": "a",
                                      "content_hash": "b", "success": True, "error": ""}),
-        ("octopus_task_history", {"task_id": "t", "limit": 50}),
-        ("octopus_session_timeline", {"limit": 50, "status": "pending"}),
+        ("octopus_task_history", {"session_id": session_id, "task_id": "t", "limit": 50}),
+        ("octopus_session_timeline", {"session_id": session_id, "limit": 50, "status": "pending"}),
     ]
     for name, arguments in calls:
         asyncio.run(mcp.tools[name](**arguments))
 
     assert seen == [(name, args) for name, args in calls]
+
+
+def test_scoped_tools_require_and_use_explicit_session_capability(monkeypatch):
+    from cao_octopus.db import db
+
+    plugin = OctopusPlugin()
+    monkeypatch.setenv("CAO_TERMINAL_ID", "1234abcd")
+    monkeypatch.setattr(
+        "cao_octopus.plugin.resolve_session_incarnation",
+        lambda *_args: _resolved_session("a" * 32),
+    )
+    monkeypatch.setattr(db, "connect", _noop_async)
+    monkeypatch.setattr(db, "disconnect", _noop_async)
+    selected = []
+
+    async def capture(repo, _arguments):
+        selected.append(repo.session)
+        return {"ok": True}
+
+    result = asyncio.run(
+        plugin._guarded(
+            "octopus_task_get",
+            capture,
+            {"id": "task", "session_id": "b" * 32},
+        )
+    )
+
+    assert result == {"ok": True}
+    assert selected == ["b" * 32]
+
+
+@pytest.mark.parametrize("session_id", [None, "placeholder", "a" * 31])
+def test_scoped_tools_reject_invalid_session_capability(session_id):
+    arguments = {"id": "task"}
+    if session_id is not None:
+        arguments["session_id"] = session_id
+
+    result = asyncio.run(
+        OctopusPlugin()._guarded("octopus_task_get", _noop_handler, arguments)
+    )
+
+    assert result["error"]["code"] == "invalid_input"
+
+
+async def _resolved_session(session_id):
+    return session_id
+
+
+async def _noop_async():
+    return None
 
 
 def test_analytics_log_omits_unset_since(monkeypatch):
