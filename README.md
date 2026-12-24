@@ -50,7 +50,7 @@ registered tools.
 ## Database setup
 
 On first database connection, the plugin applies its bundled migrations
-(001 through 008) in order. Migration 006 adds `session_id` as
+(001 through 009) in order. Migration 006 adds `session_id` as
 `VARBINARY(32)` to plans, tasks, and leases, making them session-scoped. Set
 `OCTOPUS_MIGRATIONS_DIR` only when you need to use a separate migrations
 directory instead of the packaged files.
@@ -151,7 +151,12 @@ and follows its verified `caller_id` chain to the root terminal's session
 incarnation. Child workers therefore share their caller's plan and task
 namespace; unrelated root sessions remain isolated. Missing or unverifiable
 terminal records cause the call to fail. A reused session name starts with its
-own plan and task namespace.
+own plan and task namespace. The authoritative key is the composite
+`(session_id, plan_id)` for plans and `(session_id, task_id)` for tasks; names
+alone never select data across sessions. Task creation also verifies that its
+plan and every ancestor task belong to that same session and plan. Task audit
+history and renewal idempotency keys are session-scoped as well.
 Omit `parent_task_id` when creating the root task for a request. When
 creating a child, pass its existing parent from the same plan and session.
-Octopus records the parent and derives the root.
+Octopus validates the entire ancestor chain, records the parent, and derives
+the root.

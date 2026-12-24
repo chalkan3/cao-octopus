@@ -15,6 +15,8 @@ import aiomysql
 
 from .db import db
 
+MAX_TASK_ANCESTRY_DEPTH = 64
+
 
 def _session_bytes(session_id: str) -> bytes:
     """Convert a 32-char hex session incarnation to 32 raw bytes."""
@@ -218,14 +220,89 @@ class Repository:
         payload: Any,
         parent_task_id: Optional[str],
     ) -> dict[str, Any]:
-        if not task_id or len(task_id) > 128 or len(content_hash) != 64:
-            return {"status": "conflict", "task_id": task_id}
-        root_task_id = parent_task_id if parent_task_id else task_id
+        if (
+            not task_id
+            or len(task_id) > 128
+            or not plan_id
+            or len(plan_id) > 128
+            or len(content_hash) != 64
+            or (
+                parent_task_id is not None
+                and (not parent_task_id or len(parent_task_id) > 128)
+            )
+        ):
+            return {"status": "conflict", "reason": "invalid_input", "task_id": task_id}
 
         async with db.pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("START TRANSACTION")
                 try:
+                    await cur.execute(
+                        """
+                        SELECT plan_id FROM plans
+                        WHERE session_id = %s AND plan_id = %s
+                        FOR UPDATE
+                        """,
+                        (self.session_bytes, plan_id),
+                    )
+                    if await cur.fetchone() is None:
+                        await cur.execute("ROLLBACK")
+                        return {
+                            "status": "invalid_reference",
+                            "reference": "plan",
+                            "task_id": task_id,
+                        }
+
+                    root_task_id = task_id
+                    if parent_task_id is not None:
+                        current_id = parent_task_id
+                        visited: set[str] = set()
+                        for _ in range(MAX_TASK_ANCESTRY_DEPTH):
+                            if current_id in visited:
+                                await cur.execute("ROLLBACK")
+                                return {
+                                    "status": "conflict",
+                                    "reason": "invalid_parent_chain",
+                                    "task_id": task_id,
+                                }
+                            visited.add(current_id)
+                            await cur.execute(
+                                """
+                                SELECT task_id, plan_id, parent_task_id
+                                FROM tasks
+                                WHERE session_id = %s AND task_id = %s
+                                FOR UPDATE
+                                """,
+                                (self.session_bytes, current_id),
+                            )
+                            ancestor = await cur.fetchone()
+                            if ancestor is None:
+                                await cur.execute("ROLLBACK")
+                                return {
+                                    "status": "invalid_reference",
+                                    "reference": "parent_task",
+                                    "task_id": task_id,
+                                }
+                            if ancestor["plan_id"] != plan_id:
+                                await cur.execute("ROLLBACK")
+                                return {
+                                    "status": "conflict",
+                                    "reason": "parent_plan_mismatch",
+                                    "task_id": task_id,
+                                }
+                            ancestor_parent_id = ancestor["parent_task_id"]
+                            if ancestor_parent_id is None:
+                                root_task_id = ancestor["task_id"]
+                                break
+                            current_id = ancestor_parent_id
+                        else:
+                            await cur.execute("ROLLBACK")
+                            return {
+                                "status": "conflict",
+                                "reason": "invalid_parent_chain",
+                                "task_id": task_id,
+                            }
+
                     await cur.execute(
                         """
                         INSERT INTO tasks
@@ -249,7 +326,11 @@ class Repository:
                     changed = cur.rowcount == 1
                     if not changed:
                         await cur.execute("ROLLBACK")
-                        return {"status": "conflict", "task_id": task_id}
+                        return {
+                            "status": "conflict",
+                            "reason": "task_exists",
+                            "task_id": task_id,
+                        }
 
                     await cur.execute("COMMIT")
                     return {
@@ -339,10 +420,11 @@ class Repository:
                     await cur.execute(
                         """
                         INSERT INTO audit_events
-                            (actor, action, target, details_json, created_at)
-                        VALUES (%s, 'task_claim', %s, %s, UTC_TIMESTAMP(6))
+                            (session_id, actor, action, target, details_json, created_at)
+                        VALUES (%s, %s, 'task_claim', %s, %s, UTC_TIMESTAMP(6))
                         """,
                         (
+                            self.session_bytes,
                             owner,
                             task_id,
                             _json({"observed_status": observed_status, "new_hash": new_hash}),
@@ -367,6 +449,9 @@ class Repository:
             return False
         if not all(c.isalnum() or c in "-_" for c in renewal_id):
             return False
+        intent_id = "task_renew:" + hashlib.sha256(
+            _json([self.session, task_id, renewal_id]).encode("utf-8")
+        ).hexdigest()
 
         async with db.pool.acquire() as conn:
             async with conn.cursor(aiomysql.DictCursor) as cur:
@@ -378,7 +463,7 @@ class Repository:
                         SELECT result_json FROM mutation_intents
                         WHERE intent_id = %s
                         """,
-                        (f"task_renew:{task_id}:{renewal_id}",),
+                        (intent_id,),
                     )
                     row = await cur.fetchone()
                     if row is not None:
@@ -434,7 +519,7 @@ class Repository:
                         VALUES (%s, 'task_renew', %s, 'pending', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                         """,
                         (
-                            f"task_renew:{task_id}:{renewal_id}",
+                            intent_id,
                             _json({
                                 "context": _json([self.session, task_id, owner, content_hash]),
                                 "generation": generation,
@@ -532,11 +617,11 @@ class Repository:
                         """
                         SELECT actor, action, target, details_json, created_at
                         FROM audit_events
-                        WHERE target = %s
+                        WHERE session_id = %s AND target = %s
                         ORDER BY event_id ASC
                         LIMIT %s
                         """,
-                        (task_id, n),
+                        (self.session_bytes, task_id, n),
                     )
                     audit_rows = await cur2.fetchall()
             for row in audit_rows:

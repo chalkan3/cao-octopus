@@ -76,7 +76,7 @@ def test_packaged_migrations_are_available(monkeypatch):
     monkeypatch.delenv("OCTOPUS_MIGRATIONS_DIR", raising=False)
     migrations = _migrations_directory()
     assert migrations == Path(__file__).resolve().parents[1] / "src/cao_octopus/migrations"
-    assert len(list(migrations.glob("*.sql"))) == 8
+    assert len(list(migrations.glob("*.sql"))) == 9
 
 
 def test_aiomysql_escapes_binary_session_parameters():

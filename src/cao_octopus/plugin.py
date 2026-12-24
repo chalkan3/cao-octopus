@@ -101,7 +101,7 @@ class OctopusPlugin(CaoPlugin):
 
         @mcp.tool()
         async def octopus_plan_get(id: str) -> dict[str, object]:
-            """Read an Octopus plan by stable plan id."""
+            """Read a plan by id inside the authenticated orchestrator session."""
             return await self._guarded("octopus_plan_get", self._plan_get, {"id": id})
 
         @mcp.tool()
@@ -131,14 +131,14 @@ class OctopusPlugin(CaoPlugin):
 
         @mcp.tool()
         async def octopus_task_list(limit: int = 100) -> dict[str, Any]:
-            """List a bounded page of durable Octopus tasks."""
+            """List tasks belonging to the authenticated orchestrator session."""
             return await self._guarded(
                 "octopus_task_list", self._task_list, {"limit": limit}
             )
 
         @mcp.tool()
         async def octopus_task_get(id: str) -> dict[str, object]:
-            """Read a durable Octopus task by id."""
+            """Read a task id only within the authenticated orchestrator session."""
             return await self._guarded("octopus_task_get", self._task_get, {"id": id})
 
         @mcp.tool()
@@ -149,7 +149,7 @@ class OctopusPlugin(CaoPlugin):
             payload: dict[str, Any],
             parent_task_id: str | None = None,
         ) -> dict[str, object]:
-            """Create a task with durable execution instructions in the current session."""
+            """Create a task linked to a plan and optional parent in this session."""
             return await self._guarded(
                 "octopus_task_create",
                 self._task_create,
@@ -435,7 +435,22 @@ class OctopusPlugin(CaoPlugin):
             arguments.get("parent_task_id"),
         )
         if data.get("status") == "conflict":
-            return errors.error("invalid_input", f"task {arguments['task_id']} already exists")
+            reason = data.get("reason")
+            if reason == "parent_plan_mismatch":
+                message = "parent task must belong to the same plan and session"
+            elif reason == "invalid_parent_chain":
+                message = "parent task hierarchy is invalid"
+            elif reason == "task_exists":
+                message = f"task {arguments['task_id']} already exists"
+            else:
+                message = "invalid task or plan reference"
+            return errors.error("invalid_input", message)
+        if data.get("status") == "invalid_reference":
+            reference = data.get("reference")
+            label = "plan" if reference == "plan" else "parent task"
+            return errors.error(
+                "not_found", f"{label} not found in the current plan session"
+            )
         return errors.success(data)
 
     async def _task_claim(
