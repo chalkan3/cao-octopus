@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS mutation_intents(intent_id VARCHAR(128) PRIMARY KEY,operation VARCHAR(64) NOT NULL,result_json JSON NOT NULL,state ENUM('pending','committed') NOT NULL,created_at DATETIME(6) NOT NULL,updated_at DATETIME(6) NOT NULL,INDEX(state,created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

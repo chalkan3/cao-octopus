@@ -1,0 +1,1 @@
+ALTER TABLE steps ADD COLUMN content_hash CHAR(64) NULL;

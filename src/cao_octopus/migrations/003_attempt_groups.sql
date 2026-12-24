@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS attempt_groups(group_id VARCHAR(128) PRIMARY KEY,best_of TINYINT UNSIGNED NOT NULL,max_cost DOUBLE NOT NULL,created_at DATETIME(6) NOT NULL,updated_at DATETIME(6) NOT NULL,CONSTRAINT chk_attempt_group_n CHECK(best_of BETWEEN 1 AND 10),CONSTRAINT chk_attempt_group_cost CHECK(max_cost>0)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
