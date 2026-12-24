@@ -1,5 +1,8 @@
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -158,3 +161,45 @@ def test_configure_profiles_preserves_content_and_is_idempotent(monkeypatch, tmp
         server.shutdown()
         thread.join(timeout=2)
         server.server_close()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="installer requires Bash")
+def test_installer_runs_from_stdin_without_unbound_bash_source(tmp_path, monkeypatch):
+    repository_root = Path(__file__).resolve().parents[1]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (bin_dir / "curl").write_text(
+        "#!/bin/sh\n"
+        "output=\n"
+        "previous=\n"
+        "for argument do\n"
+        '  if [ "$previous" = "-o" ]; then output=$argument; previous=; continue; fi\n'
+        '  if [ "$argument" = "-o" ]; then previous=-o; fi\n'
+        "done\n"
+        'if [ -n "$output" ]; then printf \'%s\\n\' '
+        '\'print("mock profile configurator ran")\' > "$output"; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    for executable in (bin_dir / "uv", bin_dir / "curl"):
+        executable.chmod(0o755)
+
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join((str(bin_dir), os.environ.get("PATH", ""))),
+    )
+    monkeypatch.setenv("NO_COLOR", "1")
+    result = subprocess.run(
+        ["bash", "-s"],
+        input=(repository_root / "install.sh").read_text(encoding="utf-8"),
+        text=True,
+        capture_output=True,
+        cwd=repository_root,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "mock profile configurator ran" in result.stdout
+    assert "Installation complete" in result.stdout
+    assert "unbound variable" not in result.stderr
