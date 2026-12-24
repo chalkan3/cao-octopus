@@ -68,7 +68,7 @@ class OctopusPlugin(CaoPlugin):
     def on_mcp_server(self, mcp) -> None:
         @mcp.tool()
         async def octopus_status() -> dict[str, object]:
-            """Read Octopus health and return this CAO session's delegation key."""
+            """Return this CAO session's session_id capability for plan/task calls and delegation."""
             return await self._guarded("octopus_status", self._status, {})
 
         @mcp.tool()
@@ -132,7 +132,7 @@ class OctopusPlugin(CaoPlugin):
             resolved_inputs: Any,
             content_hash: str,
         ) -> dict[str, object]:
-            """Create or update a plan using its orchestrator session capability."""
+            """Create or update a plan; returns session_id for delegated workers."""
             return await self._guarded(
                 "octopus_plan_upsert",
                 self._plan_upsert,
@@ -179,7 +179,7 @@ class OctopusPlugin(CaoPlugin):
             payload: dict[str, Any],
             parent_task_id: str | None = None,
         ) -> dict[str, object]:
-            """Create a task under the orchestrator session capability provided."""
+            """Create a task; include its returned session_id with task_id in CAO assign."""
             return await self._guarded(
                 "octopus_task_create",
                 self._task_create,
