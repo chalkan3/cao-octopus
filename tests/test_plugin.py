@@ -285,10 +285,15 @@ def test_scoped_tools_require_and_use_explicit_session_capability(monkeypatch):
     from cao_octopus.db import db
 
     plugin = OctopusPlugin()
+    # A delegated session capability remains usable after its CAO terminal ends.
     monkeypatch.setenv("CAO_TERMINAL_ID", "1234abcd")
+
+    def fail_if_resolved(*_args):
+        pytest.fail("explicit session capabilities must not resolve terminal identity")
+
     monkeypatch.setattr(
         "cao_octopus.plugin.resolve_session_incarnation",
-        lambda *_args: _resolved_session("a" * 32),
+        fail_if_resolved,
     )
     monkeypatch.setattr(db, "connect", _noop_async)
     monkeypatch.setattr(db, "disconnect", _noop_async)

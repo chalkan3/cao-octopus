@@ -1,8 +1,9 @@
 """Octopus CAO plugin — Python-only implementation.
 
 Connects directly to Dolt (MySQL protocol) via aiomysql, replacing the
-previous Rust subprocess stdio bridge. Session identity is resolved
-dynamically from ``CAO_TERMINAL_ID`` through the CAO terminal API.
+previous Rust subprocess stdio bridge. Current-session identity is resolved
+from ``CAO_TERMINAL_ID`` through the CAO terminal API; delegated tools use an
+explicit session capability.
 """
 
 import asyncio
@@ -24,7 +25,7 @@ from .session import INCARNATION_RE, resolve_session_incarnation
 
 _LOGGER = logging.getLogger(__name__)
 
-# Session-scoped tools require a resolved CAO session before touching the DB.
+# Session-scoped tools use either the current terminal or an explicit capability.
 SESSION_SCOPED_TOOLS = {
     "octopus_status",
     "octopus_task_create",
@@ -333,36 +334,40 @@ class OctopusPlugin(CaoPlugin):
                 )
             requested_session_id = candidate
 
-        terminal_id = os.environ.get("CAO_TERMINAL_ID", "")
-        if not _TERMINAL_ID_RE.match(terminal_id):
-            return errors.error(
-                "identity_unavailable", "CAO_TERMINAL_ID missing or invalid"
-            )
+        session_id = requested_session_id
+        if session_id is None:
+            terminal_id = os.environ.get("CAO_TERMINAL_ID", "")
+            if not _TERMINAL_ID_RE.match(terminal_id):
+                return errors.error(
+                    "identity_unavailable", "CAO_TERMINAL_ID missing or invalid"
+                )
 
-        try:
-            session_id = await asyncio.wait_for(
-                resolve_session_incarnation(terminal_id, timeout),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            return errors.error(
-                "timeout", f"timed out resolving CAO session for terminal {terminal_id}"
-            )
-        except ValueError as exc:
-            msg = str(exc)
-            if msg == "terminal not found":
-                return errors.error(
-                    "not_found", f"CAO terminal {terminal_id} not found"
+            try:
+                session_id = await asyncio.wait_for(
+                    resolve_session_incarnation(terminal_id, timeout),
+                    timeout=timeout,
                 )
-            if msg == "terminal not active":
+            except asyncio.TimeoutError:
                 return errors.error(
-                    "identity_unavailable", f"CAO terminal {terminal_id} is not active"
+                    "timeout",
+                    f"timed out resolving CAO session for terminal {terminal_id}",
                 )
-            # Network errors (could not reach CAO API, timeout, etc.)
-            return errors.error(
-                "identity_unavailable",
-                f"could not resolve CAO session for terminal {terminal_id}: {msg}",
-            )
+            except ValueError as exc:
+                msg = str(exc)
+                if msg == "terminal not found":
+                    return errors.error(
+                        "not_found", f"CAO terminal {terminal_id} not found"
+                    )
+                if msg == "terminal not active":
+                    return errors.error(
+                        "identity_unavailable",
+                        f"CAO terminal {terminal_id} is not active",
+                    )
+                # Network errors (could not reach CAO API, timeout, etc.)
+                return errors.error(
+                    "identity_unavailable",
+                    f"could not resolve CAO session for terminal {terminal_id}: {msg}",
+                )
 
         try:
             await db.connect()
