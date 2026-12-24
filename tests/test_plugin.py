@@ -6,6 +6,8 @@ import sys
 import types
 from types import SimpleNamespace
 
+import pytest
+
 try:
     import cli_agent_orchestrator.plugins  # noqa: F401
 except ImportError:
@@ -152,6 +154,93 @@ def test_identity_lookup_rejects_inactive_terminal(monkeypatch):
     assert raised
 
     monkeypatch.setenv("CAO_TERMINAL_ID", terminal_id)
+
+
+def test_child_terminals_inherit_caller_session_without_crossing_roots(monkeypatch):
+    import requests
+    from cao_octopus.session import resolve_session_incarnation
+
+    records = {
+        "11111111": {
+            "id": "11111111",
+            "session_incarnation_id": "b" * 32,
+            "status": "processing",
+            "caller_id": "22222222",
+        },
+        "22222222": {
+            "id": "22222222",
+            "session_incarnation_id": "a" * 32,
+            "status": "completed",
+            "caller_id": None,
+        },
+        "33333333": {
+            "id": "33333333",
+            "session_incarnation_id": "c" * 32,
+            "status": "idle",
+            "caller_id": None,
+        },
+    }
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, terminal):
+            self.terminal = terminal
+
+        def json(self):
+            return self.terminal
+
+        def raise_for_status(self):
+            pass
+
+    def fake_get(url, timeout):
+        terminal_id = url.rsplit("/", 1)[-1]
+        return FakeResponse(records[terminal_id])
+
+    monkeypatch.setattr(requests, "get", fake_get)
+
+    assert asyncio.run(resolve_session_incarnation("11111111", 15)) == "a" * 32
+    assert asyncio.run(resolve_session_incarnation("33333333", 15)) == "c" * 32
+
+
+def test_caller_chain_cycles_fail_closed(monkeypatch):
+    import requests
+    from cao_octopus.session import resolve_session_incarnation
+
+    records = {
+        "11111111": {
+            "id": "11111111",
+            "session_incarnation_id": "a" * 32,
+            "status": "processing",
+            "caller_id": "22222222",
+        },
+        "22222222": {
+            "id": "22222222",
+            "session_incarnation_id": "b" * 32,
+            "caller_id": "11111111",
+        },
+    }
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, terminal):
+            self.terminal = terminal
+
+        def json(self):
+            return self.terminal
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda url, timeout: FakeResponse(records[url.rsplit("/", 1)[-1]]),
+    )
+
+    with pytest.raises(ValueError, match="caller chain contains a cycle"):
+        asyncio.run(resolve_session_incarnation("11111111", 15))
 
 
 def test_lifecycle_wrappers_route_to_guarded():

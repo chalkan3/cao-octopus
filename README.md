@@ -147,9 +147,11 @@ operations not listed above are unavailable through this plugin.
 
 Plan and task calls use the terminal identity injected by CAO. The plugin
 resolves the terminal through CAO's authenticated terminal API on every call
-and passes the recorded session incarnation to Octopus as `session_id`
-(`VARBINARY(32)`). Missing or unverifiable terminal records cause the call to
-fail. A reused session name starts with its own plan and task namespace.
+and follows its verified `caller_id` chain to the root terminal's session
+incarnation. Child workers therefore share their caller's plan and task
+namespace; unrelated root sessions remain isolated. Missing or unverifiable
+terminal records cause the call to fail. A reused session name starts with its
+own plan and task namespace.
 Omit `parent_task_id` when creating the root task for a request. When
 creating a child, pass its existing parent from the same plan and session.
 Octopus records the parent and derives the root.
