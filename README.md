@@ -23,6 +23,8 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#architecture">Architecture</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#agent-profiles">Agent profiles</a> ·
   <a href="#tools">Tools</a> ·
@@ -50,12 +52,94 @@ flowchart LR
 
 **Highlights**
 
-- Python package managed with `uv`; no Rust subprocess bridge.
-- Plans and tasks isolated by CAO session capability.
-- Explicit, safe handoff of tasks between supervisor and workers.
-- Dolt-backed edit claims, exclusive file leases, and conflict-aware Git integration.
-- Idempotent analytics snapshots from persisted task states.
-- Dolt/MySQL storage with migrations bundled in the package.
+- Python package managed with `uv`; the plugin connects directly to Dolt/MySQL
+  and does not use a Rust subprocess bridge.
+- Plans, tasks, task leases, and task history are scoped by a CAO session
+  capability shared with authorized workers.
+- GitPython-backed repository preparation, per-attempt worktrees, explicit-path
+  commits, conflict checks, FIFO integration, and safe cleanup.
+- Dolt-backed edit claims and optional exclusive file leases with TTLs and
+  fencing tokens.
+- Explicit, idempotent analytics snapshots from persisted task states.
+- A GitHub installer that installs the plugin and configures existing CAO
+  supervisor/developer profiles while preserving their other settings.
+
+## Features
+
+| Area | Capabilities |
+| --- | --- |
+| Plans and tasks | Session-scoped plans with version-based compare-and-swap; structured task payloads; content hashes; claim, renew, transition, history, and timeline operations. |
+| CAO handoff | Resolve the current CAO terminal and working directory; pass the exact `session_id` capability to authorized workers; support CAO's native `assign`, `handoff`, and `send_message` flow. |
+| Git repositories | Initialize a repository when needed; create an explicit baseline commit; create or recover a branch/worktree for each task attempt; inspect, commit explicit paths, and clean up only eligible worktrees. |
+| Parallel edits | Register `edit_intents` claims against the task's base commit and file hash; report same-file/scope overlaps; optionally serialize exclusive edits with file leases and fencing tokens. Claims are advisory coordination, not locks. |
+| Integration | Preview real Git merge conflicts without changing the target; maintain a repository-wide FIFO queue; serialize integration; reject dirty checkouts, active file leases, and conflicting merges. |
+| Dolt state | Apply packaged schema migrations automatically; persist plans, tasks, worktrees, claims, leases, integration locks, and audit events; create explicit Dolt checkpoints when requested. |
+| Analytics | Explicitly ingest a plan as an idempotent snapshot; read outcomes and supported tables at a revision or compare revisions. Ingestion does not invent scores. |
+| Installation | Install from GitHub into the CAO `uv` tool environment; validate and update local profiles through the CAO API; preserve the original profile and create a private backup before changing it. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    supervisor["CAO supervisor"] --> worker["CAO workers"]
+    supervisor --> plugin["OctopusPlugin<br/>MCP tools"]
+    worker --> plugin
+    plugin --> session["CAO session resolver"]
+    session --> caoapi["CAO terminal API"]
+    plugin --> repo["Repository<br/>plans, tasks, claims"]
+    repo --> db["Database<br/>aiomysql"]
+    db --> dolt[("Dolt / MySQL")]
+    plugin --> wt["GitPython worktree manager"]
+    wt --> git["Git repository<br/>source code"]
+    installer["install.sh + profile configurator"] --> profiles["CAO profile API"]
+```
+
+### Repository components
+
+| Component | Responsibility |
+| --- | --- |
+| `pyproject.toml` | Package metadata, Python/runtime dependency declarations, CAO plugin entry point, build backend, and pytest configuration. |
+| `uv.lock` | Resolved dependency versions for reproducible `uv` installs. |
+| `src/cao_octopus/plugin.py` | Registers the Octopus MCP tools on CAO MCP surfaces, validates tool input, resolves session capabilities, and coordinates repository/task workflows. |
+| `src/cao_octopus/repository.py` | Dolt/MySQL data-access layer for plans, tasks, leases, worktree records, edit claims, integration queues/locks, audit events, and analytics. Mutations use transactional or compare-and-set guards. |
+| `src/cao_octopus/db.py` | Manages the aiomysql pool, starts/initializes local Dolt when available, creates the target database, applies migrations, and repairs legacy worktree schema. |
+| `src/cao_octopus/session.py` | Resolves the CAO terminal's session incarnation and working directory through the CAO terminal API. |
+| `src/cao_octopus/worktrees.py` | GitPython-backed repository initialization, path validation, worktree creation/inspection/cleanup, file and patch hashes, merge-conflict checks, and branch integration. |
+| `src/cao_octopus/models.py` | Pydantic domain models for plans, tasks, leases, outcomes, and hash results. |
+| `src/cao_octopus/errors.py` | Standardized success and error response envelopes for MCP operations. |
+| `src/cao_octopus/migrations/` | Versioned SQL migrations `001` through `012`, bundled with the Python package and applied on connection. |
+| `install.sh` | Installs the plugin into the CAO `uv` tool environment and invokes profile configuration. |
+| `scripts/configure_profiles.py` | Preserves and validates full CAO profile documents, enables `cao-mcp-server` when missing, and adds managed Octopus instructions. |
+| `tests/` | Covers MCP registration and workflows, repository/database behavior, real Git worktree and merge behavior, and installer/profile configuration. |
+
+### Runtime stack
+
+| Component | Role |
+| --- | --- |
+| Python 3.11+ and `uv` | Python runtime, package installation, dependency locking, and build/test commands. |
+| CAO 2.6.0 | MCP plugin host, agent profiles, terminal/session API, task assignment, and worker messaging. |
+| Dolt with MySQL protocol | Shared, versionable control-plane database; a compatible MySQL endpoint can be configured through the database URL. |
+| `aiomysql` | Async database connection pool and SQL transport. |
+| Git and GitPython | Source-code version control, isolated worktrees, explicit-path commits, and integration. |
+| Pydantic | Validation and serialization for Octopus domain models. |
+
+### Task execution flow
+
+1. The supervisor obtains the CAO `session_id`, creates a versioned plan, and
+   creates tasks with complete JSON payloads and `edit_intents` for code files.
+2. The worker calls `octopus_task_start`. Octopus claims or resumes the task,
+   ensures the repository exists, requires a baseline commit, prepares the
+   attempt's worktree, and registers declared edit claims.
+3. The worker edits only the returned worktree, tests the change, commits
+   explicit paths through Octopus, and transitions the task with its actual
+   result. For CAO `assign`, it sends its result through `send_message`.
+4. The supervisor waits for CAO's inbox callback instead of polling, verifies
+   the task state, then integrates eligible branches through the FIFO merge
+   path. Analytics ingestion and Dolt checkpoints are explicit operations.
+
+Git remains the source of truth for source code. Dolt is the control plane for
+plans, task state, edit claims, file leases, coordination locks, audit events,
+and analytics snapshots; a Dolt checkpoint does not replace a Git commit.
 
 ## Quick start
 
@@ -63,6 +147,7 @@ flowchart LR
 
 - Python **3.11+** and [`uv`](https://docs.astral.sh/uv/).
 - CAO **2.6.0**, running `cao-server`.
+- Git available on `PATH` for repository and worktree operations.
 - Dolt/MySQL reachable through `OCTOPUS_DATABASE_URL`.
 - Install into the **same uv tool environment** as `cao-server`.
 
@@ -118,12 +203,41 @@ plugin versions.
 Coordination is shared by sessions using the same local repository root;
 separate clones do not share file leases or an integration queue.
 
+| Migration | Purpose |
+| --- | --- |
+| `001_control_plane` | Base control-plane and analytics schema, including legacy mirror tables. |
+| `002_commit_intents` | Idempotency records for database mutations. |
+| `003_attempt_groups` | Best-of attempt group metadata. |
+| `004_sync_support` | Content hashes for synchronized steps. |
+| `005_mirror_key_collation` | Binary-safe keys for mirrored data. |
+| `006_session_workflow` | Session-scoped plans, tasks, leases, and task ancestry. |
+| `007_task_payload` | Structured task payload storage. |
+| `008_cao_outcome_metadata` | CAO session and agent metadata for outcomes. |
+| `009_session_scoped_audit` | Session scope and indexing for audit events. |
+| `010_worktrees` | Registered task worktrees and repository identity. |
+| `011_edit_coordination` | File claims, exclusive leases, integration state, and append-only edit events. |
+| `012_worktree_state` | Legacy worktree-state compatibility; startup repair also fills missing path-hash schema. |
+
+### Runtime environment variables
+
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `OCTOPUS_DATABASE_URL` | `mysql://root@127.0.0.1:3306/octopus` | Dolt/MySQL connection string. |
-| `OCTOPUS_MCP_TIMEOUT_SECONDS` | `15` | Per-call timeout; valid range is greater than 0 and at most 60 seconds. |
+| `OCTOPUS_DATABASE_URL` | `mysql://root@127.0.0.1:3306/octopus` | Dolt/MySQL connection string. Takes precedence over `DATABASE_URL`. |
+| `DATABASE_URL` | Unset | Fallback database connection string when `OCTOPUS_DATABASE_URL` is unset. |
+| `OCTOPUS_DATA_DIR` | `/tmp/octopus-data` | Local Dolt data directory parent; the plugin uses its `octopus` subdirectory. |
+| `OCTOPUS_MCP_TIMEOUT_SECONDS` | `15` | Plugin operation timeout; must be greater than 0 and at most 60 seconds. |
 | `OCTOPUS_MIGRATIONS_DIR` | Packaged migrations | Optional override for the SQL migration directory. |
 | `OCTOPUS_WORKTREE_ROOT` | System temporary directory | Optional parent directory for isolated task worktrees. |
+| `CAO_API_HOST` | `127.0.0.1` | CAO API host used to resolve the active terminal session and working directory. |
+| `CAO_API_PORT` | `9889` | CAO API port used by the plugin. |
+
+### Installer environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CAO_API_URL` | `http://127.0.0.1:9889` | CAO API base URL used by the profile configurator. |
+| `CAO_API_TOKEN` | Unset | Optional bearer token for an authenticated CAO API. |
+| `XDG_CACHE_HOME` | `~/.cache` | Cache root for private profile backups; backups are placed in `cao-octopus/profile-backups`. |
 
 Install the package into the environment that runs CAO. Installing it into a
 different Python environment will not register its entry point with the
@@ -317,31 +431,32 @@ changes do not require that restart.
 
 ## Tools
 
-| Tool | What it does |
-| --- | --- |
-| `octopus_status` | Checks Octopus/Dolt health and returns the active root session's `session_id`. |
-| `octopus_repository_prepare` | Initializes Git when needed and creates only the explicitly requested initial commit using GitPython. |
-| `octopus_plan_get`, `octopus_plan_upsert` | Reads or compare-and-swap updates a session-scoped plan. |
-| `octopus_task_list`, `octopus_task_get` | Lists or reads tasks in the supplied session. `task_get` includes the JSON payload. |
-| `octopus_task_create` | Creates a task with a JSON payload (maximum 64 KiB). |
-| `octopus_task_start` | Claims/resumes a task and creates or recovers its registered worktree in one call. |
-| `octopus_task_claim`, `octopus_task_renew`, `octopus_task_transition` | Claims, renews, and completes/fails a leased task. |
-| `octopus_worktree_commit` | Commits only explicit paths in the active task worktree using GitPython. |
-| `octopus_worktree_status`, `octopus_worktree_list` | Inspects registered worktrees without changing them. |
-| `octopus_worktree_cleanup` | Removes a clean terminal worktree only after its claims are integrated or released; preserves the branch. |
-| `octopus_edit_conflicts` | Lists same-file edit claims and marks potential scope overlap and base-content equality. |
-| `octopus_edit_history` | Reads append-only claim and lease events for one task attempt. |
-| `octopus_edit_lease_acquire`, `octopus_edit_lease_renew`, `octopus_edit_lease_release` | Manage exclusive per-file leases with TTLs and fencing tokens. |
-| `octopus_edit_claim_release` | Releases an unused claim, or audits a completed conflicted claim as superseded. |
-| `octopus_worktree_conflict_check` | Compares claims and previews the actual Git merge with `git merge-tree`, without modifying the target branch. |
-| `octopus_worktree_integration_queue` | Shows the repository-wide FIFO of ready, conflicted, or integrating claims. |
-| `octopus_worktree_integrate` | Serializes and merges the oldest conflict-free task branch into the checked-out base branch. |
-| `octopus_dolt_checkpoint` | Explicitly commits the shared Octopus control-plane state to Dolt. |
-| `octopus_task_history`, `octopus_session_timeline` | Reads task lifecycle events or the scoped task timeline. |
-| `octopus_analytics_ingest(session_id, plan_id)` | Explicitly snapshots persisted plan tasks into analytics; safe to repeat. |
-| `octopus_analytics_log`, `octopus_analytics_outcomes` | Reads recorded runs and outcomes. |
-| `octopus_analytics_asof`, `octopus_analytics_diff` | Reads supported analytics tables at a revision or compares revisions. |
-| `octopus_hash` | Generates a SHA-256 digest for `content_hash` values. |
+| Area | Tool | What it does |
+| --- | --- | --- |
+| Session and repository | `octopus_status` | Checks Octopus/Dolt health and returns the active root session's `session_id`. |
+| Session and repository | `octopus_repository_prepare` | Initializes Git when needed and creates only the explicitly requested initial commit using GitPython. |
+| Plans | `octopus_hash` | Generates a SHA-256 digest for plan/task `content_hash` values. |
+| Plans | `octopus_plan_get`, `octopus_plan_upsert` | Reads or compare-and-swap updates a session-scoped plan. |
+| Tasks | `octopus_task_create` | Creates a task with a JSON payload (maximum 64 KiB). |
+| Tasks | `octopus_task_list`, `octopus_task_get` | Lists or reads tasks in the supplied session; `task_get` includes the JSON payload. |
+| Tasks | `octopus_task_claim`, `octopus_task_start` | Claims a task directly, or claims/resumes it and provisions its worktree in one call. `task_start` is the normal worker path. |
+| Tasks | `octopus_task_renew`, `octopus_task_transition` | Renews a task lease and completes or fails the leased task. |
+| Tasks | `octopus_task_history`, `octopus_session_timeline` | Reads task lifecycle events or the session-scoped task timeline. |
+| Worktrees | `octopus_worktree_create` | Creates or recovers the worktree for an already leased task; use `task_start` for normal startup. |
+| Worktrees | `octopus_worktree_commit` | Commits only explicit paths in the active task worktree using GitPython. |
+| Worktrees | `octopus_worktree_status`, `octopus_worktree_list` | Inspects registered worktrees without changing them. |
+| Worktrees | `octopus_worktree_cleanup` | Removes a clean terminal worktree only after its claims are integrated or released; preserves the branch. |
+| Edit coordination | `octopus_edit_conflicts` | Lists same-file edit claims and reports potential scope overlap and base-content equality. |
+| Edit coordination | `octopus_edit_history` | Reads append-only claim and lease events for one task attempt. |
+| Edit coordination | `octopus_edit_claim_release` | Releases an unused claim or audits a completed conflicted claim as superseded. |
+| Edit coordination | `octopus_edit_lease_acquire`, `octopus_edit_lease_renew`, `octopus_edit_lease_release` | Manage exclusive per-file leases with TTLs and fencing tokens. |
+| Integration | `octopus_worktree_conflict_check` | Compares claims and previews the actual Git merge with `git merge-tree`, without modifying the target branch. |
+| Integration | `octopus_worktree_integration_queue` | Shows the repository-wide FIFO of ready, conflicted, or integrating claims. |
+| Integration | `octopus_worktree_integrate` | Serializes and merges the oldest conflict-free task branch into the checked-out base branch. |
+| Integration | `octopus_dolt_checkpoint` | Explicitly commits the shared Octopus control-plane state to Dolt. |
+| Analytics | `octopus_analytics_ingest(session_id, plan_id)` | Explicitly snapshots persisted plan tasks into analytics; safe to repeat. |
+| Analytics | `octopus_analytics_log`, `octopus_analytics_outcomes` | Reads recorded runs and outcomes. |
+| Analytics | `octopus_analytics_asof`, `octopus_analytics_diff` | Reads supported analytics tables at a revision or compares revisions. |
 
 The normal worker path is one `octopus_task_start` call; a separate
 `octopus_worktree_create` is available only for recovery of an already leased
