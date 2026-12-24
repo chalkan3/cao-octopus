@@ -77,6 +77,13 @@ def test_packaged_migrations_are_available(monkeypatch):
     assert len(list(migrations.glob("*.sql"))) == 8
 
 
+def test_aiomysql_escapes_binary_session_parameters():
+    from aiomysql.connection import escape_bytes_prefixed
+
+    assert callable(escape_bytes_prefixed)
+    assert isinstance(escape_bytes_prefixed(b"\x00" * 32), str)
+
+
 def test_non_finite_timeouts_are_rejected(monkeypatch):
     plugin = OctopusPlugin()
     for value in ("NaN", "inf", "-inf"):
