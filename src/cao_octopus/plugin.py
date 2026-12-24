@@ -8,6 +8,7 @@ dynamically from ``CAO_TERMINAL_ID`` through the CAO terminal API.
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -20,6 +21,8 @@ from . import errors
 from .db import db
 from .repository import Repository
 from .session import resolve_session_incarnation
+
+_LOGGER = logging.getLogger(__name__)
 
 # Session-scoped tools require a resolved CAO session before touching the DB.
 SESSION_SCOPED_TOOLS = {
@@ -276,6 +279,7 @@ class OctopusPlugin(CaoPlugin):
             except asyncio.TimeoutError:
                 return errors.error("timeout", "Octopus request timed out")
             except Exception:
+                _LOGGER.exception("Octopus tool %s failed", tool_name)
                 return errors.error("backend_error", "Octopus operation failed")
 
         terminal_id = os.environ.get("CAO_TERMINAL_ID", "")
@@ -324,6 +328,7 @@ class OctopusPlugin(CaoPlugin):
         except asyncio.TimeoutError:
             return errors.error("timeout", "Octopus request timed out")
         except Exception as exc:
+            _LOGGER.exception("Octopus tool %s failed", tool_name)
             return errors.error(
                 "backend_error", f"Octopus operation failed: {exc}"
             )

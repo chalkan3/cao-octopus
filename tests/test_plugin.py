@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import tomllib
 from pathlib import Path
 import sys
@@ -82,6 +83,18 @@ def test_non_finite_timeouts_are_rejected(monkeypatch):
         monkeypatch.setenv("OCTOPUS_MCP_TIMEOUT_SECONDS", value)
         result = asyncio.run(plugin._guarded("octopus_status", _noop_handler, {}))
         assert result["error"]["code"] == "not_configured"
+
+
+def test_hash_errors_are_logged(caplog):
+    async def fail():
+        raise TypeError("broken handler")
+
+    with caplog.at_level(logging.ERROR, logger="cao_octopus.plugin"):
+        result = asyncio.run(OctopusPlugin()._guarded("octopus_hash", fail, {}))
+
+    assert result["error"]["code"] == "backend_error"
+    assert "Octopus tool octopus_hash failed" in caplog.text
+    assert "Traceback" in caplog.text
 
 
 def test_identity_missing_or_invalid(monkeypatch):
