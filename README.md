@@ -1,79 +1,114 @@
-# Install and configure the Octopus CAO plugin
+<h1 align="center">🐙 CAO Octopus</h1>
 
-This guide installs the Python implementation that registers Octopus tools
-on CAO MCP surfaces. The plugin connects directly to Dolt (MySQL protocol)
-via aiomysql and no longer requires a Rust subprocess bridge. Every profile
-that handles work must have access to `cao-mcp-server` and must be extended
-with the Octopus workflow guidance so workers read task instructions from
-Dolt payloads.
+<p align="center">
+  <strong>Session-safe orchestration and analytics for CAO agents.</strong><br>
+  A Python-only MCP plugin for plans, delegated tasks, and execution snapshots.
+</p>
 
-## Prerequisites
+<p align="center">
+  <a href="https://github.com/chalkan3/cao-octopus/stargazers">
+    <img alt="GitHub stars" src="https://img.shields.io/github/stars/chalkan3/cao-octopus?style=for-the-badge&logo=github">
+  </a>
+  <a href="https://github.com/chalkan3/cao-octopus/issues">
+    <img alt="GitHub issues" src="https://img.shields.io/github/issues/chalkan3/cao-octopus?style=for-the-badge&logo=github">
+  </a>
+  <a href="https://github.com/chalkan3/cao-octopus/commits/main">
+    <img alt="Latest commit" src="https://img.shields.io/github/last-commit/chalkan3/cao-octopus?style=for-the-badge&logo=git">
+  </a>
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white">
+  <img alt="Managed with uv" src="https://img.shields.io/badge/project-uv-6E44FF?style=for-the-badge">
+  <img alt="CAO 2.6.0" src="https://img.shields.io/badge/CAO-2.6.0-111827?style=for-the-badge">
+  <img alt="Dolt and MySQL" src="https://img.shields.io/badge/storage-Dolt%20%7C%20MySQL-00758F?style=for-the-badge">
+</p>
 
-- CAO **2.6.0**. The package pins `cli-agent-orchestrator==2.6.0`.
-- A Python/uv environment running `cao-server`.
-- A running Dolt/MySQL instance reachable via `OCTOPUS_DATABASE_URL`
-  (defaults to `mysql://root@127.0.0.1:3306/octopus`).
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#agent-profiles">Agent profiles</a> ·
+  <a href="#tools">Tools</a> ·
+  <a href="#security-and-scope">Security</a> ·
+  <a href="#development">Development</a>
+</p>
 
-Install `cao-octopus` into the same Python environment as `cao-server`;
-installing it into a separate Python environment will not register its entry
-point with the running server.
+---
 
-## Install from GitHub
+## Overview
 
-Install the package into the same `uv` tool environment as `cao-server`. Replace
-the repository URL with the public or private GitHub repository containing this
-project:
+CAO Octopus adds session-scoped plans and task lifecycle tools to the
+[CLI Agent Orchestrator (CAO)](https://github.com/awslabs/cli-agent-orchestrator).
+Supervisors can delegate work to developers without relying on task names
+alone: each authorized worker receives the orchestrator's `session_id`
+capability together with the task ID.
+
+```mermaid
+flowchart LR
+    supervisor["CAO supervisor"] -->|"assign: task_id + session_id"| worker["CAO developer"]
+    supervisor -->|"MCP tools"| plugin["cao-octopus"]
+    worker -->|"MCP tools + same capability"| plugin
+    plugin --> storage[("Dolt / MySQL")]
+```
+
+**Highlights**
+
+- Python package managed with `uv`; no Rust subprocess bridge.
+- Plans and tasks isolated by CAO session capability.
+- Explicit, safe handoff of tasks between supervisor and workers.
+- Idempotent analytics snapshots from persisted task states.
+- Dolt/MySQL storage with migrations bundled in the package.
+
+## Quick start
+
+### Requirements
+
+- Python **3.11+** and [`uv`](https://docs.astral.sh/uv/).
+- CAO **2.6.0**, running `cao-server`.
+- Dolt/MySQL reachable through `OCTOPUS_DATABASE_URL`.
+- Install into the **same uv tool environment** as `cao-server`.
+
+### Install from GitHub
 
 ```sh
 uv tool install --reinstall cli-agent-orchestrator==2.6.0 \
   --with "cao-octopus @ git+https://github.com/chalkan3/cao-octopus.git"
 ```
 
-For a local checkout, run the same command from the project root and replace
-the `--with` argument with `--with-editable .`. During development, prepare the
-project and run its tests with:
+For a local checkout, run this from the project root:
 
 ```sh
-uv sync --group dev
-uv run pytest
-uv build
+uv tool install --reinstall cli-agent-orchestrator==2.6.0 \
+  --with-editable .
 ```
 
-`uv.lock` pins the resolved dependency graph, while `pyproject.toml` declares
-the package metadata, runtime dependencies, CAO entry point, and test tools.
-The distributable package includes the SQL migrations it needs at runtime.
+Restart `cao-server` after installing or changing the plugin. Reconnect the
+CAO MCP client/session so it loads the registered tools.
 
-Restart `cao-server` after installation or plugin changes. Restart/reload the
-CAO MCP client process or session too, so it reconnects and fetches the
-registered tools.
+## Configuration
 
-## Database setup
+The plugin creates its database tables and applies the packaged migrations
+(001–009) on its first database connection. Migration 006 scopes plans, tasks,
+and leases by session.
 
-On first database connection, the plugin applies its bundled migrations
-(001 through 009) in order. Migration 006 adds `session_id` as
-`VARBINARY(32)` to plans, tasks, and leases, making them session-scoped. Set
-`OCTOPUS_MIGRATIONS_DIR` only when you need to use a separate migrations
-directory instead of the packaged files.
-
-| Variable | Default | Meaning |
+| Variable | Default | Purpose |
 | --- | --- | --- |
-| `OCTOPUS_DATABASE_URL` | `mysql://root@127.0.0.1:3306/octopus` | Dolt/MySQL connection DSN. |
-| `OCTOPUS_MCP_TIMEOUT_SECONDS` | `15` | Per-call timeout in seconds; must satisfy `0 < value <= 60`. |
-| `OCTOPUS_MIGRATIONS_DIR` | Bundled with the package | Optional path to a directory containing the ordered SQL migrations. |
+| `OCTOPUS_DATABASE_URL` | `mysql://root@127.0.0.1:3306/octopus` | Dolt/MySQL connection string. |
+| `OCTOPUS_MCP_TIMEOUT_SECONDS` | `15` | Per-call timeout; valid range is greater than 0 and at most 60 seconds. |
+| `OCTOPUS_MIGRATIONS_DIR` | Packaged migrations | Optional override for the SQL migration directory. |
 
-## Update the `code_supervisor` and `developer` profiles
+Install the package into the environment that runs CAO. Installing it into a
+different Python environment will not register its entry point with the
+server.
 
-The Octopus tools are registered on `cao-mcp-server` and
-`cao-ops-mcp-server`. Agent profiles normally use `cao-mcp-server`; enabling
-one server does not automatically enable the other. Both the supervisor that
-creates and assigns work and the developer that executes it need the correct
-instructions and MCP access.
+## Agent profiles
 
-### 1. Check the profile names and MCP access
+Both the supervisor that creates/assigns work and the developer that executes
+it need the `cao-mcp-server` MCP surface and role-appropriate Octopus
+instructions. The plugin also registers on `cao-ops-mcp-server`, but enabling
+one server does not enable the other.
 
-The standard profile names are `code_supervisor` and `developer`. List and
-inspect the profiles in your CAO installation; deployments may use different
-names or customized copies:
+### 1. Find and inspect the profiles
+
+The usual names are `code_supervisor` and `developer`; use your installation's
+actual profile names if they differ:
 
 ```sh
 cao profile list
@@ -81,15 +116,14 @@ cao profile show code_supervisor
 cao profile show developer
 ```
 
-Confirm that both profiles have `cao-mcp-server` enabled and that their
-existing role/tool restrictions are correct. Do not give a read-only profile
-write tools just to make Octopus work.
+Confirm that both profiles have `cao-mcp-server` enabled. Preserve their
+existing role and tool restrictions; do not grant write tools to a read-only
+profile.
 
-### 2. Export the complete profiles before editing
+### 2. Export complete profile sources
 
-The examples below use the local CAO API at port `9889`; change the URL if your
-server uses another host or port. `jq` is used to safely preserve Markdown and
-YAML when extracting profile content.
+These examples use the local CAO API at port `9889`. Change `CAO_API_URL` if
+your server uses another host or port. You will need `curl` and `jq`.
 
 ```sh
 export CAO_API_URL="${CAO_API_URL:-http://127.0.0.1:9889}"
@@ -104,47 +138,41 @@ ${EDITOR:-vi} code_supervisor.md
 ${EDITOR:-vi} developer.md
 ```
 
-`GET /agents/profiles/{name}/source` returns the complete profile Markdown,
-including its YAML front matter. Keep that front matter and the existing
-instructions; append the role-specific block below to the matching file.
-`PUT /agents/profiles/{name}` replaces the whole profile, so never submit only
-the added block. If your profile has a different name, use that name in the
-API path and filename.
+The `GET /agents/profiles/{name}/source` endpoint returns the complete
+Markdown profile, including YAML front matter. Keep the existing content and
+append the matching role-specific block below. The
+`PUT /agents/profiles/{name}` endpoint **replaces the full profile**, so never
+submit only the added instructions.
 
-### 3. Add the supervisor instructions
+### 3. Supervisor instructions
 
-Append this block to `code_supervisor.md` (or the profile used to create the
-supervisor):
+Append this block to `code_supervisor.md` or the profile that creates
+supervisors:
 
 ```text
 ## Octopus session handoff - supervisor
 
 - Before creating or selecting a plan/task, call `octopus_status` and retain
   the exact `session_id` it returns.
-- Pass that same `session_id` to every Octopus plan/task tool call. It is
-  required by the current tool schema.
-- When creating a task, store the full execution instructions and expected
-  result in its JSON `payload`.
+- Pass that same `session_id` to every Octopus plan/task tool call.
+- Store complete execution instructions and the expected result in the task's
+  JSON `payload`.
 - In the initial CAO `assign`/handoff message, include both the exact
-  `task_id` and `session_id`. Do not assign a worker with only a task ID.
-- The worker must use the supplied `session_id` for task read, claim, renew,
-  list, and transition calls. Do not claim a worker's task as the supervisor.
-- After the plan's tasks have reached their final states, call
+  `task_id` and `session_id`. Never assign a worker with only a task ID.
+- The worker must use that session capability for task get/list/claim/renew/
+  transition calls. Do not claim a worker's task as the supervisor.
+- After the plan's tasks reach their final states, call
   `octopus_analytics_ingest` with that plan's `session_id` and `plan_id`.
-  It snapshots persisted state, is safe to retry, and does not invent scores.
-- If the capability is missing or an Octopus call fails, do not assign or
-  continue through another workflow; stop and report the error.
+  Ingestion is safe to retry and does not invent scores.
+- If the capability is missing or an Octopus call fails, stop and report it;
+  do not assign or continue through another workflow.
 - Treat `session_id` as a bearer capability. Share it only with the worker
   authorized for that task.
 ```
 
-The `session_id` returned by `octopus_status` is the scope for the
-orchestrator's plan and tasks. Include it in the worker's first message along
-with the task ID so that the worker can access exactly that scope.
+### 4. Developer instructions
 
-### 4. Add the developer instructions
-
-Append this block to `developer.md` (or the profile used by assigned workers):
+Append this block to `developer.md` or the profile used by assigned workers:
 
 ```text
 ## Octopus session handoff - developer
@@ -153,38 +181,32 @@ Append this block to `developer.md` (or the profile used by assigned workers):
   `session_id`.
 - Before editing files or doing task work, call `octopus_task_get` with both
   values, read its `payload`, and claim the task in that same session.
-- Pass the exact same `session_id` to every task list/get/claim/renew/transition
-  call for the task.
-- Do not call `octopus_status` and substitute the worker's own session for the
-  supervisor-provided capability; that may select a different task namespace.
-- If the assignment has no `session_id`, do not start the work or edit files.
+- Pass the exact same `session_id` to every task list/get/claim/renew/
+  transition call.
+- Do not call `octopus_status` and substitute the worker's own session for
+  the supervisor-provided capability.
+- If the assignment has no `session_id`, do not start work or edit files.
   Ask the supervisor to resend the assignment with the capability.
-- Do not invent or manually report analytics. Complete the task lifecycle
-  transition; the supervisor ingests the plan's persisted task states after
-  the workers finish.
-- If an Octopus call fails, stop and report the error; do not continue using a
-  separate task file or another workflow.
-- Treat `session_id` as a bearer capability and do not share it outside the
-  authorized worker chain.
+- Do not fabricate analytics. Complete the task transition with its actual
+  result; the supervisor ingests the plan after the workers finish.
+- If an Octopus call fails, stop and report the error. Treat the capability
+  as secret and do not share it outside the authorized worker chain.
 ```
 
-For example, the read calls require the session explicitly:
+The task read calls look like this:
 
 ```text
 octopus_task_get(id="<task_id>", session_id="<session_id>")
 octopus_task_list(session_id="<session_id>")
 ```
 
-Other task lifecycle tools also require that same `session_id`, in addition to
-their other required arguments. The JSON `payload` returned by
-`octopus_task_get` is the durable source of execution instructions; do not
-use a separate task file as the source of truth.
+The JSON `payload` returned by `octopus_task_get` is the durable source of
+execution instructions. Do not use a separate task file as the source of
+truth.
 
-### 5. Validate, save, and verify both profiles
+### 5. Validate, save, and verify
 
-Validate the complete profile files before replacing the server copies. The
-validation endpoint returns `valid: true` only when there are no validation
-errors:
+Validate both complete profile files before replacing either server copy:
 
 ```bash
 set -euo pipefail
@@ -197,7 +219,7 @@ for profile in code_supervisor developer; do
 done
 ```
 
-After both validate, replace each complete profile:
+After validation succeeds, save the profiles:
 
 ```sh
 for profile in code_supervisor developer; do
@@ -207,8 +229,7 @@ for profile in code_supervisor developer; do
 done
 ```
 
-Verify that the API serves the updated instructions and inspect the parsed
-MCP configuration:
+Confirm the updated prompt and MCP configuration are served:
 
 ```sh
 for profile in code_supervisor developer; do
@@ -218,101 +239,90 @@ for profile in code_supervisor developer; do
 done
 ```
 
-Prompt-only profile updates apply to newly created agents; an already-running
-supervisor or worker keeps its original prompt, so start a new agent/session
-or reassign the task to a new worker. Changing `mcpServers` requires a new or
-reloaded agent/MCP client. Restart `cao-server` as well when installing or
-changing the plugin registration. A prompt is guidance, not technical
-enforcement: verify that a test worker actually reads and claims its task
-before doing work.
+Prompt changes apply to **new agents**; running agents keep their original
+instructions. Start a new agent/session or reassign the task to a new worker.
+Changing `mcpServers` requires a new or reloaded agent/MCP client. Restart
+`cao-server` when installing or changing plugin registration; prompt-only
+changes do not require that restart.
 
-## Exposed tools
+## Tools
 
-Each database call opens a connection to Dolt, runs the requested operation,
-and closes the connection. `octopus_status` resolves the active CAO terminal
-from `CAO_TERMINAL_ID` and returns the session capability needed by the
-plan/task tools. Plan/task calls use the explicit capability, so an authorized
-worker can continue using its assigned scope after the originating terminal
-has finished.
+| Tool | What it does |
+| --- | --- |
+| `octopus_status` | Checks Octopus/Dolt health and returns the active root session's `session_id`. |
+| `octopus_plan_get`, `octopus_plan_upsert` | Reads or compare-and-swap updates a session-scoped plan. |
+| `octopus_task_list`, `octopus_task_get` | Lists or reads tasks in the supplied session. `task_get` includes the JSON payload. |
+| `octopus_task_create` | Creates a task with a JSON payload (maximum 64 KiB). |
+| `octopus_task_claim`, `octopus_task_renew`, `octopus_task_transition` | Claims, renews, and completes/fails a leased task. |
+| `octopus_task_history`, `octopus_session_timeline` | Reads task lifecycle events or the scoped task timeline. |
+| `octopus_analytics_ingest(session_id, plan_id)` | Explicitly snapshots persisted plan tasks into analytics; safe to repeat. |
+| `octopus_analytics_log`, `octopus_analytics_outcomes` | Reads recorded runs and outcomes. |
+| `octopus_analytics_asof`, `octopus_analytics_diff` | Reads supported analytics tables at a revision or compares revisions. |
+| `octopus_hash` | Generates a SHA-256 digest for `content_hash` values. |
 
-- **Status:** `octopus_status` reports Octopus and Dolt health.
-- **Analytics:** `octopus_analytics_log` reads the bounded log;
-  `octopus_analytics_outcomes` reads recent outcomes.
-  `octopus_analytics_ingest(session_id, plan_id)` explicitly snapshots the
-  persisted tasks for one plan into the analytics tables. It is idempotent
-  and can be repeated after task state changes; it records no score.
-- **Plans:** `octopus_plan_get` reads a plan; `octopus_plan_upsert` creates
-  or compare-and-swap updates one.
-- **Tasks:** `octopus_task_list` and `octopus_task_get` read tasks;
-  `octopus_task_get` returns the session-scoped JSON `payload` containing
-  execution instructions. `octopus_task_create` requires a JSON object
-  payload (maximum 64 KiB) and stores it with the task in Dolt.
-  `octopus_task_claim` claims an eligible task; `octopus_task_renew` renews
-  its lease using a unique `renewal_id` for each logical renewal (reuse the
-  ID only for retries); `octopus_task_transition` completes or fails a
-  leased task. `octopus_task_history` reads a task's lifecycle history.
-  `octopus_session_timeline` reads all tasks in the current session.
-- **Hash:** `octopus_hash` generates a SHA-256 digest of a JSON value for
-  use as `content_hash` in Octopus tools.
+Plan/task calls require the supervisor's exact `session_id`. Pass it in the
+initial `assign` message; task IDs alone do not identify a session.
 
-Migration 007 adds `tasks.payload_json`. Existing tasks may have no payload;
-new task creation requires an object no larger than 64 KiB. Task reads remain
-scoped to the explicitly supplied session capability.
-Analytics tables are separate from task records and stay empty until populated.
-Call `octopus_analytics_ingest` with the plan's `session_id` and `plan_id` to
-record a run, one step per persisted task, and outcomes for terminal tasks.
-It derives success only from `succeeded`/`dead` task states, leaves score
-unset, and can be safely retried. The analytics read tools expose aggregate
-records globally; generated IDs are opaque and do not expose task IDs,
-payloads, or the session capability.
+### Analytics snapshots
 
-## Verify the setup
+Analytics records are separate from task records. The read tools remain empty
+until a plan is explicitly ingested. After its tasks reach final states, the
+supervisor calls:
 
-1. Where feasible, check that the package entry point and import are visible
-   to the Python environment used by CAO. For an activated venv, for example:
+```text
+octopus_analytics_ingest(
+  session_id="<session_id>",
+  plan_id="<plan_id>"
+)
+```
 
-   ```sh
-   python -c 'from importlib.metadata import entry_points; print([e for e in entry_points(group="cao.plugins") if e.name == "octopus"])'
-   python -c 'import cao_octopus.plugin; print("plugin import ok")'
-   ```
+The plugin reads the plan and task states from that session and idempotently
+writes one run, one step per task, and outcomes for tasks in `succeeded` or
+`dead` state. It does not create scores. Generated analytics IDs are opaque;
+the global analytics readers do not expose task IDs, payloads, or the session
+capability. Ingest again after state changes to refresh the snapshot.
 
-2. Restart `cao-server` and inspect its startup log for `Loaded CAO plugin: octopus`.
-3. Reconnect the CAO MCP client/session and verify the tool names above appear.
-4. Call `octopus_status`. A successful response has `ok: true` with a `data`
-   object. `not_configured` usually means timeout configuration is invalid;
-   `identity_unavailable` means the CAO terminal is missing or no longer
-   active; `not_found` identifies a missing plan or task; `backend_error`
-   is reserved for other tool failures; malformed responses use
-   `invalid_response` or `protocol_error`.
+## Security and scope
 
-These checks do not prove every Octopus MVP gate.
+`octopus_status` resolves the active CAO terminal through CAO's API. Its
+`session_id` is a bearer capability: an orchestrator may pass it to the
+specific worker authorized to access that plan. Explicit plan/task calls use
+the supplied capability and can continue after the originating terminal
+finishes.
+
+Plans, tasks, leases, task history, and task lookups are scoped by the
+capability. Reusing a plan or task name in another session creates a separate
+namespace. Task creation validates that its plan and every ancestor belong to
+the same session and plan. Keep the capability private and share it only
+through the authorized delegation chain.
+
+## Development
+
+From a development checkout:
+
+```sh
+uv sync --group dev
+uv run pytest
+uv build
+```
+
+## Verify the installation
+
+In the CAO environment, verify the package entry point and import:
+
+```sh
+python -c 'from importlib.metadata import entry_points; print([e for e in entry_points(group="cao.plugins") if e.name == "octopus"])'
+python -c 'import cao_octopus.plugin; print("plugin import ok")'
+```
+
+Then restart `cao-server`, confirm its log contains
+`Loaded CAO plugin: octopus`, reconnect the MCP client/session, and check that
+the tools above are listed. Call `octopus_status` and verify `ok: true`.
 
 ## Scope and limitations
 
-The plugin exposes status, analytics, plans, task lifecycle, and hash tools
-only. Terminal and memory operations are unsupported. External mirror sync is
-not implemented here; `octopus_analytics_ingest` is the explicit task-to-
-analytics snapshot operation. Branch/merge and other operations not listed
-above are unavailable through this plugin.
-
-### Session ownership
-
-The plugin validates the active terminal through CAO's API when resolving the
-current session, including for `octopus_status`. `octopus_status` returns the
-root session's `session_id`; every plan/task call requires that value
-explicitly. For these calls, the capability itself authorizes the scope and
-does not depend on the originating terminal still being active. An
-orchestrator can pass it in a CAO `assign` message to authorize that worker,
-including when the worker is running under another CAO root or the
-orchestrator terminal has finished. Independent sessions cannot access the
-data using task or plan names alone. Missing or invalid capabilities are
-rejected.
-A reused session name gets its own plan and task namespace. The authoritative key is the composite
-`(session_id, plan_id)` for plans and `(session_id, task_id)` for tasks; names
-alone never select data across sessions. Task creation also verifies that its
-plan and every ancestor task belong to that same session and plan. Task audit
-history and renewal idempotency keys are session-scoped as well.
-Omit `parent_task_id` when creating the root task for a request. When
-creating a child, pass its existing parent from the same plan and session.
-Octopus validates the entire ancestor chain, records the parent, and derives
-the root.
+The plugin exposes status, analytics, plans, task lifecycle, and hash tools.
+Terminal and memory operations are unsupported. External mirror sync,
+branch/merge operations, and other tools not listed above are not implemented.
+Analytics snapshots must be ingested explicitly with
+`octopus_analytics_ingest`.
