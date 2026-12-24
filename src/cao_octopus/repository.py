@@ -1,9 +1,10 @@
 """Data access layer for Octopus domain entities.
 
-All operations are scoped to a single CAO session, identified by the
-``session_id`` (a 32-byte value derived from the terminal's
-``session_incarnation_id``). Mutations use compare-and-set / compare-and-swap
-guards so concurrent workers cannot corrupt state.
+Plan, task, and claim operations are scoped to one CAO session, identified by
+the ``session_id`` (a 32-byte value derived from the terminal's
+``session_incarnation_id``). File leases and integration locks are instead
+scoped to the local repository so concurrent sessions coordinate safely.
+Mutations use compare-and-set / compare-and-swap guards.
 """
 
 import hashlib
@@ -29,6 +30,14 @@ def _now() -> datetime:
 
 def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _is_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in "0123456789abcdef" for char in value)
+    )
 
 
 class Repository:
@@ -80,8 +89,18 @@ class Repository:
         resolved_inputs: Any,
         content_hash: str,
     ) -> dict[str, Any]:
-        if not plan_id or len(plan_id) > 128 or len(content_hash) != 64:
-            return {"status": "conflict", "plan_id": plan_id, "expected_version": expected_version}
+        if not plan_id or len(plan_id) > 128:
+            return {"status": "invalid_input", "reason": "plan_id must be 1-128 characters"}
+        if expected_version < 0:
+            return {
+                "status": "invalid_input",
+                "reason": "expected_version must be 0 to create or the current positive version to update",
+            }
+        if not _is_sha256(content_hash):
+            return {
+                "status": "invalid_input",
+                "reason": "content_hash must be a 64-character lowercase SHA-256 digest; generate it with octopus_hash",
+            }
 
         async with db.pool.acquire() as conn:
             async with conn.cursor() as cur:
@@ -214,6 +233,1448 @@ class Repository:
             "payload": json.loads(payload) if payload else None,
         }
 
+    async def worktree_get(self, task_id: str, attempt: int) -> Optional[dict[str, Any]]:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    """
+                    SELECT task_id, attempt, repository_id, repository_root,
+                           worktree_path, path_hash, branch_name, base_commit,
+                           head_commit, owner, state, last_error, created_at, updated_at
+                    FROM worktrees
+                    WHERE session_id = %s AND task_id = %s AND attempt = %s
+                    """,
+                    (self.session_bytes, task_id, attempt),
+                )
+                row = await cur.fetchone()
+        return self._worktree_dict(row) if row else None
+
+    async def worktree_list(
+        self, task_id: Optional[str], limit: int = 100
+    ) -> list[dict[str, Any]]:
+        n = max(1, min(limit, 500))
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                if task_id is None:
+                    await cur.execute(
+                        """
+                        SELECT task_id, attempt, repository_id, repository_root,
+                               worktree_path, path_hash, branch_name, base_commit,
+                               head_commit, owner, state, last_error, created_at, updated_at
+                        FROM worktrees
+                        WHERE session_id = %s
+                        ORDER BY updated_at DESC, task_id ASC, attempt DESC
+                        LIMIT %s
+                        """,
+                        (self.session_bytes, n),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT task_id, attempt, repository_id, repository_root,
+                               worktree_path, path_hash, branch_name, base_commit,
+                               head_commit, owner, state, last_error, created_at, updated_at
+                        FROM worktrees
+                        WHERE session_id = %s AND task_id = %s
+                        ORDER BY attempt DESC
+                        LIMIT %s
+                        """,
+                        (self.session_bytes, task_id, n),
+                    )
+                rows = await cur.fetchall()
+        return [self._worktree_dict(row) for row in rows]
+
+    async def worktree_reserve(
+        self,
+        task_id: str,
+        attempt: int,
+        repository_id: str,
+        repository_root: str,
+        worktree_path: str,
+        path_hash: str,
+        branch_name: str,
+        base_commit: str,
+        owner: str,
+    ) -> dict[str, Any]:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        SELECT repository_id, repository_root, worktree_path,
+                               path_hash, branch_name, base_commit, state
+                        FROM worktrees
+                        WHERE session_id = %s AND task_id = %s AND attempt = %s
+                        FOR UPDATE
+                        """,
+                        (self.session_bytes, task_id, attempt),
+                    )
+                    row = await cur.fetchone()
+                    if row is not None:
+                        expected = (
+                            repository_id,
+                            repository_root,
+                            worktree_path,
+                            path_hash,
+                            branch_name,
+                            base_commit,
+                        )
+                        actual = (
+                            row["repository_id"],
+                            row["repository_root"],
+                            row["worktree_path"],
+                            row["path_hash"],
+                            row["branch_name"],
+                            row["base_commit"],
+                        )
+                        if actual != expected or row["state"] == "removed":
+                            await cur.execute("ROLLBACK")
+                            return {"status": "conflict", "task_id": task_id}
+                        if row["state"] != "ready":
+                            await cur.execute(
+                                """
+                                UPDATE worktrees
+                                SET owner = %s, state = 'preparing', last_error = NULL,
+                                    updated_at = UTC_TIMESTAMP(6)
+                                WHERE session_id = %s AND task_id = %s AND attempt = %s
+                                """,
+                                (owner, self.session_bytes, task_id, attempt),
+                            )
+                    else:
+                        await cur.execute(
+                            """
+                            INSERT INTO worktrees
+                                (session_id, task_id, attempt, repository_id,
+                                 repository_root, worktree_path, path_hash,
+                                 branch_name, base_commit, owner, state,
+                                 created_at, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                    'preparing', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                            """,
+                            (
+                                self.session_bytes,
+                                task_id,
+                                attempt,
+                                repository_id,
+                                repository_root,
+                                worktree_path,
+                                path_hash,
+                                branch_name,
+                                base_commit,
+                                owner,
+                            ),
+                        )
+                    await cur.execute("COMMIT")
+                    return {"status": "ok"}
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def worktree_mark_ready(
+        self, task_id: str, attempt: int, head_commit: str
+    ) -> bool:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE worktrees
+                    SET state = 'ready', head_commit = %s, last_error = NULL,
+                        updated_at = UTC_TIMESTAMP(6)
+                    WHERE session_id = %s AND task_id = %s AND attempt = %s
+                      AND state IN ('preparing', 'ready')
+                    """,
+                    (head_commit, self.session_bytes, task_id, attempt),
+                )
+                return cur.rowcount == 1
+
+    async def worktree_mark_error(
+        self, task_id: str, attempt: int, message: str
+    ) -> None:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE worktrees
+                    SET state = 'error', last_error = %s,
+                        updated_at = UTC_TIMESTAMP(6)
+                    WHERE session_id = %s AND task_id = %s AND attempt = %s
+                    """,
+                    (message[:2048], self.session_bytes, task_id, attempt),
+                )
+
+    async def worktree_mark_removed(self, task_id: str, attempt: int) -> bool:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE worktrees
+                    SET state = 'removed', updated_at = UTC_TIMESTAMP(6)
+                    WHERE session_id = %s AND task_id = %s AND attempt = %s
+                      AND state = 'ready'
+                    """,
+                    (self.session_bytes, task_id, attempt),
+                )
+                return cur.rowcount == 1
+
+    async def worktree_update_head(
+        self, task_id: str, attempt: int, head_commit: str
+    ) -> bool:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE worktrees
+                    SET head_commit = %s, updated_at = UTC_TIMESTAMP(6)
+                    WHERE session_id = %s AND task_id = %s AND attempt = %s
+                      AND state = 'ready'
+                    """,
+                    (head_commit, self.session_bytes, task_id, attempt),
+                )
+                return cur.rowcount == 1
+
+    # ------------------------------------------------------ edit coordination
+
+    async def edit_claim_register_many(
+        self, claims: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        if not claims:
+            return {"status": "ok", "claims": []}
+
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    registered = []
+                    for claim in claims:
+                        await cur.execute(
+                            """
+                            INSERT IGNORE INTO edit_claims
+                                (claim_id, session_id, repository_id, task_id, attempt,
+                                 file_path, file_path_hash, scope, scope_hash, owner,
+                                 worktree_path, branch_name, base_commit, base_blob_sha,
+                                 intent_summary, state, created_at, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                    %s, %s, %s, 'in_progress', UTC_TIMESTAMP(6),
+                                    UTC_TIMESTAMP(6))
+                            """,
+                            (
+                                claim["claim_id"],
+                                self.session_bytes,
+                                claim["repository_id"],
+                                claim["task_id"],
+                                claim["attempt"],
+                                claim["file_path"],
+                                claim["file_path_hash"],
+                                claim["scope"],
+                                claim["scope_hash"],
+                                claim["owner"],
+                                claim["worktree_path"],
+                                claim["branch_name"],
+                                claim["base_commit"],
+                                claim["base_blob_sha"],
+                                claim["intent_summary"],
+                            ),
+                        )
+                        inserted = cur.rowcount == 1
+                        await cur.execute(
+                            """
+                            SELECT claim_id, repository_id, task_id, attempt, file_path,
+                                   file_path_hash, scope, owner, worktree_path, branch_name,
+                                   base_commit, base_blob_sha, intent_summary, patch_sha,
+                                   state, ready_at, created_at, updated_at
+                            FROM edit_claims
+                            WHERE claim_id = %s
+                            FOR UPDATE
+                            """,
+                            (claim["claim_id"],),
+                        )
+                        row = await cur.fetchone()
+                        if row is None:
+                            await cur.execute("ROLLBACK")
+                            return {
+                                "status": "conflict",
+                                "reason": "claim_identity_conflict",
+                            }
+                        expected = (
+                            claim["repository_id"],
+                            claim["task_id"],
+                            claim["attempt"],
+                            claim["file_path"],
+                            claim["scope"],
+                            claim["owner"],
+                            claim["base_commit"],
+                        )
+                        actual = (
+                            row["repository_id"],
+                            row["task_id"],
+                            row["attempt"],
+                            row["file_path"],
+                            row["scope"],
+                            row["owner"],
+                            row["base_commit"],
+                        )
+                        if expected != actual:
+                            await cur.execute("ROLLBACK")
+                            return {
+                                "status": "conflict",
+                                "reason": "claim_identity_conflict",
+                            }
+                        if not inserted and row["state"] == "released":
+                            await cur.execute(
+                                """
+                                UPDATE edit_claims
+                                SET state = 'in_progress', patch_sha = NULL, ready_at = NULL,
+                                    updated_at = UTC_TIMESTAMP(6)
+                                WHERE claim_id = %s AND state = 'released'
+                                """,
+                                (claim["claim_id"],),
+                            )
+                            row["state"] = "in_progress"
+                            row["patch_sha"] = None
+                            row["ready_at"] = None
+                            await self._insert_edit_event(
+                                cur,
+                                claim,
+                                "claim_reopened",
+                                {"scope": claim["scope"]},
+                            )
+                        elif inserted:
+                            await self._insert_edit_event(
+                                cur,
+                                claim,
+                                "claim_registered",
+                                {
+                                    "scope": claim["scope"],
+                                    "base_commit": claim["base_commit"],
+                                    "base_blob_sha": claim["base_blob_sha"],
+                                },
+                            )
+                        registered.append(self._edit_claim_dict(row))
+
+                    await cur.execute("COMMIT")
+                    return {"status": "ok", "claims": registered}
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def edit_claims_for_task(
+        self, task_id: str, attempt: int
+    ) -> list[dict[str, Any]]:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    """
+                    SELECT claim_id, repository_id, task_id, attempt, file_path,
+                           file_path_hash, scope, owner, worktree_path, branch_name,
+                           base_commit, base_blob_sha, intent_summary, patch_sha,
+                           state, ready_at, created_at, updated_at
+                    FROM edit_claims
+                    WHERE session_id = %s AND task_id = %s AND attempt = %s
+                    ORDER BY file_path, scope
+                    """,
+                    (self.session_bytes, task_id, attempt),
+                )
+                rows = await cur.fetchall()
+        return [self._edit_claim_dict(row) for row in rows]
+
+    async def edit_event_history(
+        self, task_id: str, attempt: int, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        n = max(1, min(limit, 500))
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    """
+                    SELECT event_id, claim_id, file_path, actor, action,
+                           details_json, created_at
+                    FROM edit_claim_events
+                    WHERE session_id = %s AND task_id = %s AND attempt = %s
+                    ORDER BY event_id
+                    LIMIT %s
+                    """,
+                    (self.session_bytes, task_id, attempt, n),
+                )
+                rows = await cur.fetchall()
+        return [
+            {
+                "event_id": row["event_id"],
+                "claim_id": row["claim_id"],
+                "file_path": row["file_path"],
+                "actor": row["actor"],
+                "action": row["action"],
+                "details": (
+                    json.loads(row["details_json"])
+                    if isinstance(row["details_json"], str)
+                    else row["details_json"]
+                ),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    async def edit_claim_conflicts(
+        self, task_id: str, attempt: int, repository_id: str
+    ) -> list[dict[str, Any]]:
+        active_states = ("in_progress", "ready_to_merge", "conflicted", "integrating")
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    """
+                    SELECT a.session_id AS a_session_id, a.claim_id AS a_claim_id,
+                           a.task_id AS a_task_id, a.attempt AS a_attempt,
+                           a.file_path AS a_file_path, a.scope AS a_scope,
+                           a.owner AS a_owner, a.branch_name AS a_branch_name,
+                           a.base_blob_sha AS a_base_blob_sha, a.state AS a_state,
+                           b.session_id AS b_session_id, b.claim_id AS b_claim_id,
+                           b.task_id AS b_task_id, b.attempt AS b_attempt,
+                           b.file_path AS b_file_path, b.scope AS b_scope,
+                           b.owner AS b_owner, b.branch_name AS b_branch_name,
+                           b.base_blob_sha AS b_base_blob_sha, b.state AS b_state
+                    FROM edit_claims a
+                    JOIN edit_claims b
+                      ON a.repository_id = b.repository_id
+                     AND a.file_path_hash = b.file_path_hash
+                     AND a.claim_id < b.claim_id
+                    WHERE a.repository_id = %s AND b.repository_id = %s
+                      AND NOT (a.session_id = b.session_id AND a.task_id = b.task_id
+                               AND a.attempt = b.attempt)
+                      AND ((a.session_id = %s AND a.task_id = %s AND a.attempt = %s)
+                        OR (b.session_id = %s AND b.task_id = %s AND b.attempt = %s))
+                      AND a.state IN (%s, %s, %s, %s)
+                      AND b.state IN (%s, %s, %s, %s)
+                    ORDER BY a.file_path, a.created_at, b.created_at
+                    """,
+                    (
+                        repository_id,
+                        repository_id,
+                        self.session_bytes,
+                        task_id,
+                        attempt,
+                        self.session_bytes,
+                        task_id,
+                        attempt,
+                        *active_states,
+                        *active_states,
+                    ),
+                )
+                rows = await cur.fetchall()
+
+        conflicts = []
+        for row in rows:
+            a_is_current = (
+                row["a_session_id"] == self.session_bytes
+                and row["a_task_id"] == task_id
+                and row["a_attempt"] == attempt
+            )
+            current_prefix, other_prefix = (
+                ("a", "b") if a_is_current else ("b", "a")
+            )
+            current_scope = row[f"{current_prefix}_scope"]
+            other_scope = row[f"{other_prefix}_scope"]
+            conflicts.append(
+                {
+                    "file_path": row[f"{current_prefix}_file_path"],
+                    "claim": {
+                        "same_session": (
+                            row[f"{current_prefix}_session_id"] == self.session_bytes
+                        ),
+                        "claim_id": row[f"{current_prefix}_claim_id"],
+                        "task_id": row[f"{current_prefix}_task_id"],
+                        "attempt": row[f"{current_prefix}_attempt"],
+                        "scope": current_scope,
+                        "owner": row[f"{current_prefix}_owner"],
+                        "branch": row[f"{current_prefix}_branch_name"],
+                        "state": row[f"{current_prefix}_state"],
+                    },
+                    "other": {
+                        "same_session": (
+                            row[f"{other_prefix}_session_id"] == self.session_bytes
+                        ),
+                        "claim_id": row[f"{other_prefix}_claim_id"],
+                        "task_id": row[f"{other_prefix}_task_id"],
+                        "attempt": row[f"{other_prefix}_attempt"],
+                        "scope": other_scope,
+                        "owner": row[f"{other_prefix}_owner"],
+                        "branch": row[f"{other_prefix}_branch_name"],
+                        "state": row[f"{other_prefix}_state"],
+                    },
+                    "scope_overlap": (
+                        current_scope == "*" or other_scope == "*" or current_scope == other_scope
+                    ),
+                    "base_content_same": (
+                        row[f"{current_prefix}_base_blob_sha"]
+                        == row[f"{other_prefix}_base_blob_sha"]
+                    ),
+                }
+            )
+        return conflicts
+
+    async def edit_claim_mark_ready(
+        self,
+        task_id: str,
+        attempt: int,
+        owner: str,
+        repository_id: str,
+        file_path: str,
+        file_path_hash: str,
+        patch_sha: str,
+    ) -> bool:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        UPDATE edit_claims
+                        SET patch_sha = %s, state = 'ready_to_merge',
+                            ready_at = COALESCE(ready_at, UTC_TIMESTAMP(6)),
+                            updated_at = UTC_TIMESTAMP(6)
+                        WHERE session_id = %s AND repository_id = %s AND task_id = %s
+                          AND attempt = %s AND owner = %s AND file_path_hash = %s
+                          AND state IN ('in_progress', 'ready_to_merge', 'conflicted')
+                        """,
+                        (
+                            patch_sha,
+                            self.session_bytes,
+                            repository_id,
+                            task_id,
+                            attempt,
+                            owner,
+                            file_path_hash,
+                        ),
+                    )
+                    if cur.rowcount == 0:
+                        await cur.execute("ROLLBACK")
+                        return False
+                    await self._insert_edit_event(
+                        cur,
+                        {
+                            "repository_id": repository_id,
+                            "task_id": task_id,
+                            "attempt": attempt,
+                            "owner": owner,
+                            "file_path": file_path,
+                        },
+                        "claim_ready_to_merge",
+                        {"patch_sha": patch_sha},
+                    )
+                    await cur.execute("COMMIT")
+                    return True
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def edit_claim_set_state(
+        self,
+        task_id: str,
+        attempt: int,
+        repository_id: str,
+        state: str,
+        actor: str,
+        details: dict[str, Any] | None = None,
+    ) -> bool:
+        allowed = {"ready_to_merge", "conflicted", "integrating", "merged", "released"}
+        if state not in allowed:
+            raise ValueError(f"unsupported edit claim state: {state}")
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        SELECT claim_id, file_path
+                        FROM edit_claims
+                        WHERE session_id = %s AND repository_id = %s AND task_id = %s
+                          AND attempt = %s
+                          AND state IN ('in_progress', 'ready_to_merge', 'conflicted', 'integrating')
+                        FOR UPDATE
+                        """,
+                        (self.session_bytes, repository_id, task_id, attempt),
+                    )
+                    rows = await cur.fetchall()
+                    if not rows:
+                        await cur.execute("ROLLBACK")
+                        return False
+                    await cur.execute(
+                        """
+                        UPDATE edit_claims
+                        SET state = %s,
+                            ready_at = CASE WHEN %s IN
+                                ('ready_to_merge', 'conflicted', 'integrating')
+                                THEN COALESCE(ready_at, UTC_TIMESTAMP(6))
+                                ELSE ready_at END,
+                            updated_at = UTC_TIMESTAMP(6)
+                        WHERE session_id = %s AND repository_id = %s AND task_id = %s
+                          AND attempt = %s
+                          AND state IN ('in_progress', 'ready_to_merge', 'conflicted', 'integrating')
+                        """,
+                        (
+                            state,
+                            state,
+                            self.session_bytes,
+                            repository_id,
+                            task_id,
+                            attempt,
+                        ),
+                    )
+                    for row in rows:
+                        await self._insert_edit_event(
+                            cur,
+                            {
+                                "repository_id": repository_id,
+                                "task_id": task_id,
+                                "attempt": attempt,
+                                "owner": actor,
+                                "file_path": row["file_path"],
+                                "claim_id": row["claim_id"],
+                            },
+                            f"claim_{state}",
+                            details or {},
+                        )
+                    await cur.execute("COMMIT")
+                    return True
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def edit_claim_release_path(
+        self,
+        task_id: str,
+        attempt: int,
+        repository_id: str,
+        owner: str,
+        file_path_hash: str,
+        details: dict[str, Any] | None = None,
+    ) -> bool:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        SELECT claim_id, file_path
+                        FROM edit_claims
+                        WHERE session_id = %s AND repository_id = %s AND task_id = %s
+                          AND attempt = %s AND owner = %s AND file_path_hash = %s
+                          AND state IN ('in_progress', 'ready_to_merge', 'conflicted')
+                        FOR UPDATE
+                        """,
+                        (
+                            self.session_bytes,
+                            repository_id,
+                            task_id,
+                            attempt,
+                            owner,
+                            file_path_hash,
+                        ),
+                    )
+                    rows = await cur.fetchall()
+                    if not rows:
+                        await cur.execute("ROLLBACK")
+                        return False
+                    await cur.execute(
+                        """
+                        UPDATE edit_claims
+                        SET state = 'released', updated_at = UTC_TIMESTAMP(6)
+                        WHERE session_id = %s AND repository_id = %s AND task_id = %s
+                          AND attempt = %s AND owner = %s AND file_path_hash = %s
+                        """,
+                        (
+                            self.session_bytes,
+                            repository_id,
+                            task_id,
+                            attempt,
+                            owner,
+                            file_path_hash,
+                        ),
+                    )
+                    for row in rows:
+                        await self._insert_edit_event(
+                            cur,
+                            {
+                                "repository_id": repository_id,
+                                "task_id": task_id,
+                                "attempt": attempt,
+                                "owner": owner,
+                                "file_path": row["file_path"],
+                                "claim_id": row["claim_id"],
+                            },
+                            "claim_released",
+                            details or {},
+                        )
+                    await cur.execute("COMMIT")
+                    return True
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def edit_integration_queue(
+        self, repository_id: str, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        n = max(1, min(limit, 500))
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    """
+                    SELECT session_id, claim_id, task_id, attempt, file_path, scope,
+                           owner, branch_name, state, ready_at, patch_sha
+                    FROM edit_claims
+                    WHERE repository_id = %s
+                      AND state IN ('ready_to_merge', 'conflicted', 'integrating')
+                    ORDER BY ready_at, claim_id
+                    LIMIT %s
+                    """,
+                    (repository_id, n),
+                )
+                rows = await cur.fetchall()
+        return [
+            {
+                "same_session": row["session_id"] == self.session_bytes,
+                "session_ref": hashlib.sha256(bytes(row["session_id"])).hexdigest()[:12],
+                "claim_id": row["claim_id"],
+                "task_id": row["task_id"],
+                "attempt": row["attempt"],
+                "file_path": row["file_path"],
+                "scope": row["scope"],
+                "owner": row["owner"],
+                "branch": row["branch_name"],
+                "state": row["state"],
+                "ready_at": row["ready_at"],
+                "patch_sha": row["patch_sha"],
+            }
+            for row in rows
+        ]
+
+    async def edit_active_file_leases(
+        self, repository_id: str, file_path_hashes: list[str]
+    ) -> list[dict[str, Any]]:
+        if not file_path_hashes:
+            return []
+        placeholders = ", ".join(["%s"] * len(file_path_hashes))
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    f"""
+                    SELECT session_id, repository_id, file_path, file_path_hash,
+                           task_id, attempt, owner, worktree_path, branch_name,
+                           base_commit, lease_expires_at
+                    FROM file_leases
+                    WHERE repository_id = %s AND file_path_hash IN ({placeholders})
+                      AND state = 'active' AND lease_expires_at > UTC_TIMESTAMP(6)
+                    """,
+                    (repository_id, *file_path_hashes),
+                )
+                rows = await cur.fetchall()
+        return [
+            {
+                "session_id": (
+                    self.session
+                    if row["session_id"] == self.session_bytes
+                    else bytes(row["session_id"]).hex()
+                ),
+                "repository_id": row["repository_id"],
+                "file_path": row["file_path"],
+                "task_id": row["task_id"],
+                "attempt": row["attempt"],
+                "owner": row["owner"],
+                "branch": row["branch_name"],
+                "lease_expires_at": row["lease_expires_at"],
+            }
+            for row in rows
+        ]
+
+    async def edit_lease_acquire(
+        self, claim: dict[str, Any], lease_token: str, ttl_seconds: int
+    ) -> dict[str, Any]:
+        repository_id = claim["repository_id"]
+        path_hash = claim["file_path_hash"]
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        INSERT IGNORE INTO file_leases
+                            (session_id, repository_id, file_path, file_path_hash,
+                             task_id, attempt, owner, worktree_path, branch_name,
+                             base_commit, base_blob_sha, intent_summary, lease_token,
+                             fencing_token, lease_expires_at, state, created_at, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                %s, 0, UTC_TIMESTAMP(6), 'expired', UTC_TIMESTAMP(6),
+                                UTC_TIMESTAMP(6))
+                        """,
+                        (
+                            self.session_bytes,
+                            repository_id,
+                            claim["file_path"],
+                            path_hash,
+                            claim["task_id"],
+                            claim["attempt"],
+                            claim["owner"],
+                            claim["worktree_path"],
+                            claim["branch_name"],
+                            claim["base_commit"],
+                            claim["base_blob_sha"],
+                            claim["intent_summary"],
+                            "0" * 32,
+                        ),
+                    )
+                    await cur.execute(
+                        """
+                        SELECT session_id, task_id, attempt, owner, lease_token,
+                               fencing_token, lease_expires_at,
+                               lease_expires_at > UTC_TIMESTAMP(6) AS active
+                        FROM file_leases
+                        WHERE repository_id = %s AND file_path_hash = %s
+                        FOR UPDATE
+                        """,
+                        (repository_id, path_hash),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        await cur.execute("ROLLBACK")
+                        return {"status": "error", "reason": "lease_row_missing"}
+
+                    same_owner = (
+                        row["session_id"] == self.session_bytes
+                        and row["task_id"] == claim["task_id"]
+                        and row["attempt"] == claim["attempt"]
+                        and row["owner"] == claim["owner"]
+                    )
+                    if row["active"] and not same_owner:
+                        await cur.execute("ROLLBACK")
+                        return {
+                            "status": "conflict",
+                            "reason": "file_already_leased",
+                            "lease": {
+                                "task_id": row["task_id"],
+                                "attempt": row["attempt"],
+                                "owner": row["owner"],
+                                "lease_expires_at": row["lease_expires_at"],
+                            },
+                        }
+
+                    if row["active"]:
+                        token = row["lease_token"]
+                        fencing_token = int(row["fencing_token"])
+                        action = "lease_renewed"
+                    else:
+                        token = lease_token
+                        fencing_token = int(row["fencing_token"]) + 1
+                        action = (
+                            "lease_reclaimed"
+                            if int(row["fencing_token"]) > 0
+                            else "lease_acquired"
+                        )
+                    await cur.execute(
+                        """
+                        UPDATE file_leases
+                        SET session_id = %s, task_id = %s, attempt = %s, owner = %s,
+                            worktree_path = %s, branch_name = %s, base_commit = %s,
+                            base_blob_sha = %s, intent_summary = %s, lease_token = %s,
+                            fencing_token = %s,
+                            lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL %s SECOND),
+                            state = 'active', updated_at = UTC_TIMESTAMP(6)
+                        WHERE repository_id = %s AND file_path_hash = %s
+                        """,
+                        (
+                            self.session_bytes,
+                            claim["task_id"],
+                            claim["attempt"],
+                            claim["owner"],
+                            claim["worktree_path"],
+                            claim["branch_name"],
+                            claim["base_commit"],
+                            claim["base_blob_sha"],
+                            claim["intent_summary"],
+                            token,
+                            fencing_token,
+                            ttl_seconds,
+                            repository_id,
+                            path_hash,
+                        ),
+                    )
+                    await self._insert_edit_event(
+                        cur,
+                        claim,
+                        action,
+                        {"fencing_token": fencing_token, "ttl_seconds": ttl_seconds},
+                    )
+                    await cur.execute(
+                        """
+                        SELECT lease_expires_at
+                        FROM file_leases
+                        WHERE repository_id = %s AND file_path_hash = %s
+                        """,
+                        (repository_id, path_hash),
+                    )
+                    expiry = await cur.fetchone()
+                    await cur.execute("COMMIT")
+                    return {
+                        "status": "ok",
+                        "file_path": claim["file_path"],
+                        "lease_token": token,
+                        "fencing_token": fencing_token,
+                        "lease_expires_at": expiry["lease_expires_at"],
+                        "reused": bool(row["active"]),
+                    }
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def edit_lease_renew(
+        self,
+        claim: dict[str, Any],
+        lease_token: str,
+        fencing_token: int,
+        ttl_seconds: int,
+    ) -> dict[str, Any]:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        SELECT lease_token, fencing_token, lease_expires_at,
+                               lease_expires_at > UTC_TIMESTAMP(6) AS active
+                        FROM file_leases
+                        WHERE repository_id = %s AND file_path_hash = %s
+                          AND session_id = %s AND task_id = %s AND attempt = %s
+                          AND owner = %s
+                        FOR UPDATE
+                        """,
+                        (
+                            claim["repository_id"],
+                            claim["file_path_hash"],
+                            self.session_bytes,
+                            claim["task_id"],
+                            claim["attempt"],
+                            claim["owner"],
+                        ),
+                    )
+                    row = await cur.fetchone()
+                    if (
+                        row is None
+                        or not row["active"]
+                        or row["lease_token"] != lease_token
+                        or int(row["fencing_token"]) != fencing_token
+                    ):
+                        await cur.execute("ROLLBACK")
+                        return {"status": "conflict", "reason": "stale_lease"}
+                    await cur.execute(
+                        """
+                        UPDATE file_leases
+                        SET lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL %s SECOND),
+                            updated_at = UTC_TIMESTAMP(6)
+                        WHERE repository_id = %s AND file_path_hash = %s
+                        """,
+                        (
+                            ttl_seconds,
+                            claim["repository_id"],
+                            claim["file_path_hash"],
+                        ),
+                    )
+                    await self._insert_edit_event(
+                        cur,
+                        claim,
+                        "lease_renewed",
+                        {"fencing_token": fencing_token, "ttl_seconds": ttl_seconds},
+                    )
+                    await cur.execute(
+                        """
+                        SELECT lease_expires_at FROM file_leases
+                        WHERE repository_id = %s AND file_path_hash = %s
+                        """,
+                        (claim["repository_id"], claim["file_path_hash"]),
+                    )
+                    expiry = await cur.fetchone()
+                    await cur.execute("COMMIT")
+                    return {
+                        "status": "ok",
+                        "file_path": claim["file_path"],
+                        "lease_token": lease_token,
+                        "fencing_token": fencing_token,
+                        "lease_expires_at": expiry["lease_expires_at"],
+                    }
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def edit_lease_release(
+        self, claim: dict[str, Any], lease_token: str, fencing_token: int
+    ) -> dict[str, Any]:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        SELECT lease_token, fencing_token, lease_expires_at,
+                               lease_expires_at > UTC_TIMESTAMP(6) AS active
+                        FROM file_leases
+                        WHERE repository_id = %s AND file_path_hash = %s
+                          AND session_id = %s AND task_id = %s AND attempt = %s
+                          AND owner = %s
+                        FOR UPDATE
+                        """,
+                        (
+                            claim["repository_id"],
+                            claim["file_path_hash"],
+                            self.session_bytes,
+                            claim["task_id"],
+                            claim["attempt"],
+                            claim["owner"],
+                        ),
+                    )
+                    row = await cur.fetchone()
+                    if (
+                        row is None
+                        or not row["active"]
+                        or row["lease_token"] != lease_token
+                        or int(row["fencing_token"]) != fencing_token
+                    ):
+                        await cur.execute("ROLLBACK")
+                        return {"status": "conflict", "reason": "stale_lease"}
+                    await cur.execute(
+                        """
+                        UPDATE file_leases
+                        SET state = 'released', lease_expires_at = UTC_TIMESTAMP(6),
+                            updated_at = UTC_TIMESTAMP(6)
+                        WHERE repository_id = %s AND file_path_hash = %s
+                        """,
+                        (
+                            claim["repository_id"],
+                            claim["file_path_hash"],
+                        ),
+                    )
+                    await self._insert_edit_event(
+                        cur,
+                        claim,
+                        "lease_released",
+                        {"fencing_token": fencing_token},
+                    )
+                    await cur.execute("COMMIT")
+                    return {"status": "ok", "file_path": claim["file_path"]}
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def edit_lease_revoke_task(
+        self,
+        task_id: str,
+        attempt: int,
+        owner: str,
+        repository_id: str,
+    ) -> int:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        SELECT file_path, file_path_hash, fencing_token
+                        FROM file_leases
+                        WHERE session_id = %s AND repository_id = %s AND task_id = %s
+                          AND attempt = %s AND owner = %s AND state = 'active'
+                          AND lease_expires_at > UTC_TIMESTAMP(6)
+                        FOR UPDATE
+                        """,
+                        (
+                            self.session_bytes,
+                            repository_id,
+                            task_id,
+                            attempt,
+                            owner,
+                        ),
+                    )
+                    rows = await cur.fetchall()
+                    await cur.execute(
+                        """
+                        UPDATE file_leases
+                        SET state = 'released', lease_expires_at = UTC_TIMESTAMP(6),
+                            updated_at = UTC_TIMESTAMP(6)
+                        WHERE session_id = %s AND repository_id = %s AND task_id = %s
+                          AND attempt = %s AND owner = %s AND state = 'active'
+                        """,
+                        (
+                            self.session_bytes,
+                            repository_id,
+                            task_id,
+                            attempt,
+                            owner,
+                        ),
+                    )
+                    for row in rows:
+                        await self._insert_edit_event(
+                            cur,
+                            {
+                                "repository_id": repository_id,
+                                "task_id": task_id,
+                                "attempt": attempt,
+                                "owner": owner,
+                                "file_path": row["file_path"],
+                            },
+                            "lease_revoked_task_terminal",
+                            {"fencing_token": row["fencing_token"]},
+                        )
+                    await cur.execute("COMMIT")
+                    return len(rows)
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def edit_commit_guard(
+        self,
+        repository_id: str,
+        task_id: str,
+        attempt: int,
+        owner: str,
+        paths: list[dict[str, str]],
+        lease_tokens: dict[str, str],
+        fencing_tokens: dict[str, int],
+        required_lease_paths: set[str],
+    ) -> dict[str, Any]:
+        hashes = [path["file_path_hash"] for path in paths]
+        if not hashes:
+            return {"status": "conflict", "reason": "no_commit_paths"}
+        placeholders = ", ".join(["%s"] * len(hashes))
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        f"""
+                        SELECT session_id, file_path, file_path_hash, task_id, attempt,
+                               owner, lease_token, fencing_token, lease_expires_at
+                        FROM file_leases
+                        WHERE repository_id = %s AND file_path_hash IN ({placeholders})
+                          AND state = 'active' AND lease_expires_at > UTC_TIMESTAMP(6)
+                        FOR UPDATE
+                        """,
+                        (repository_id, *hashes),
+                    )
+                    rows = await cur.fetchall()
+                    by_hash = {row["file_path_hash"]: row for row in rows}
+                    for path in paths:
+                        lease = by_hash.get(path["file_path_hash"])
+                        if lease is None:
+                            if path["file_path"] in required_lease_paths:
+                                await cur.execute("ROLLBACK")
+                                return {
+                                    "status": "conflict",
+                                    "reason": "required_file_lease_missing",
+                                    "file_path": path["file_path"],
+                                }
+                            continue
+                        token = lease_tokens.get(path["file_path"])
+                        fence = fencing_tokens.get(path["file_path"])
+                        is_owner = (
+                            lease["session_id"] == self.session_bytes
+                            and lease["task_id"] == task_id
+                            and lease["attempt"] == attempt
+                            and lease["owner"] == owner
+                        )
+                        if (
+                            not is_owner
+                            or token != lease["lease_token"]
+                            or fence is None
+                            or int(fence) != int(lease["fencing_token"])
+                        ):
+                            await cur.execute("ROLLBACK")
+                            return {
+                                "status": "conflict",
+                                "reason": "file_lease_required",
+                                "file_path": path["file_path"],
+                                "lease": {
+                                    "task_id": lease["task_id"],
+                                    "attempt": lease["attempt"],
+                                    "owner": lease["owner"],
+                                    "lease_expires_at": lease["lease_expires_at"],
+                                },
+                            }
+                    for lease in rows:
+                        await cur.execute(
+                            """
+                            UPDATE file_leases
+                            SET lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 3600 SECOND),
+                                updated_at = UTC_TIMESTAMP(6)
+                            WHERE repository_id = %s AND file_path_hash = %s
+                              AND lease_token = %s AND fencing_token = %s
+                            """,
+                            (
+                                repository_id,
+                                lease["file_path_hash"],
+                                lease["lease_token"],
+                                lease["fencing_token"],
+                            ),
+                        )
+                        await self._insert_edit_event(
+                            cur,
+                            {
+                                "repository_id": repository_id,
+                                "task_id": task_id,
+                                "attempt": attempt,
+                                "owner": owner,
+                                "file_path": lease["file_path"],
+                            },
+                            "lease_extended_for_commit",
+                            {"fencing_token": lease["fencing_token"]},
+                        )
+                    await cur.execute("COMMIT")
+                    return {"status": "ok"}
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def integration_lock_acquire(
+        self,
+        repository_id: str,
+        task_id: str,
+        attempt: int,
+        owner: str,
+        target_branch: str,
+        lease_token: str,
+        ttl_seconds: int = 120,
+    ) -> dict[str, Any]:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        INSERT IGNORE INTO integration_locks
+                            (repository_id, session_id, task_id, owner, target_branch,
+                             lease_token, fencing_token, lease_expires_at, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, 0, UTC_TIMESTAMP(6),
+                                UTC_TIMESTAMP(6))
+                        """,
+                        (
+                            repository_id,
+                            self.session_bytes,
+                            task_id,
+                            owner,
+                            target_branch,
+                            "0" * 32,
+                        ),
+                    )
+                    await cur.execute(
+                        """
+                        SELECT session_id, task_id, owner, target_branch, lease_token,
+                               fencing_token, lease_expires_at,
+                               lease_expires_at > UTC_TIMESTAMP(6) AS active
+                        FROM integration_locks
+                        WHERE repository_id = %s
+                        FOR UPDATE
+                        """,
+                        (repository_id,),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        await cur.execute("ROLLBACK")
+                        return {"status": "error", "reason": "integration_lock_missing"}
+                    same_owner = (
+                        row["session_id"] == self.session_bytes
+                        and row["task_id"] == task_id
+                        and row["owner"] == owner
+                    )
+                    if row["active"] and not same_owner:
+                        await cur.execute("ROLLBACK")
+                        return {
+                            "status": "conflict",
+                            "reason": "integration_in_progress",
+                            "owner": row["owner"],
+                            "task_id": row["task_id"],
+                            "lease_expires_at": row.get("lease_expires_at"),
+                        }
+                    token = row["lease_token"] if row["active"] else lease_token
+                    fencing = int(row["fencing_token"]) + (
+                        0 if row["active"] else 1
+                    )
+                    await cur.execute(
+                        """
+                        UPDATE integration_locks
+                        SET session_id = %s, task_id = %s, owner = %s,
+                            target_branch = %s, lease_token = %s, fencing_token = %s,
+                            lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL %s SECOND),
+                            updated_at = UTC_TIMESTAMP(6)
+                        WHERE repository_id = %s
+                        """,
+                        (
+                            self.session_bytes,
+                            task_id,
+                            owner,
+                            target_branch,
+                            token,
+                            fencing,
+                            ttl_seconds,
+                            repository_id,
+                        ),
+                    )
+                    await self._insert_edit_event(
+                        cur,
+                        {
+                            "repository_id": repository_id,
+                            "task_id": task_id,
+                            "attempt": attempt,
+                            "owner": owner,
+                            "file_path": "*",
+                        },
+                        "integration_lock_acquired",
+                        {
+                            "target_branch": target_branch,
+                            "fencing_token": fencing,
+                            "ttl_seconds": ttl_seconds,
+                        },
+                    )
+                    await cur.execute("COMMIT")
+                    return {
+                        "status": "ok",
+                        "lease_token": token,
+                        "fencing_token": fencing,
+                    }
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def integration_lock_release(
+        self,
+        repository_id: str,
+        task_id: str,
+        attempt: int,
+        owner: str,
+        lease_token: str,
+        fencing_token: int,
+    ) -> bool:
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        UPDATE integration_locks
+                        SET lease_expires_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
+                        WHERE repository_id = %s AND session_id = %s AND task_id = %s
+                          AND owner = %s AND lease_token = %s AND fencing_token = %s
+                          AND lease_expires_at > UTC_TIMESTAMP(6)
+                        """,
+                        (
+                            repository_id,
+                            self.session_bytes,
+                            task_id,
+                            owner,
+                            lease_token,
+                            fencing_token,
+                        ),
+                    )
+                    released = cur.rowcount == 1
+                    if released:
+                        await self._insert_edit_event(
+                            cur,
+                            {
+                                "repository_id": repository_id,
+                                "task_id": task_id,
+                                "attempt": attempt,
+                                "owner": owner,
+                                "file_path": "*",
+                            },
+                            "integration_lock_released",
+                            {"fencing_token": fencing_token},
+                        )
+                    await cur.execute("COMMIT")
+                    return released
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def dolt_checkpoint(self, message: str) -> dict[str, Any]:
+        if not isinstance(message, str) or not message.strip() or len(message) > 256:
+            return {
+                "status": "invalid_input",
+                "reason": "message must be 1-256 characters",
+            }
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    "CALL DOLT_COMMIT('-A', '-m', %s, '--skip-empty')",
+                    (message.strip(),),
+                )
+                row = await cur.fetchone()
+                while await cur.nextset():
+                    pass
+        if row and row.get("hash"):
+            return {"status": "ok", "commit_hash": row["hash"], "message": message.strip()}
+        return {"status": "no_changes", "commit_hash": None, "message": message.strip()}
+
+    async def _insert_edit_event(
+        self,
+        cur: Any,
+        claim: dict[str, Any],
+        action: str,
+        details: dict[str, Any],
+    ) -> None:
+        await cur.execute(
+            """
+            INSERT INTO edit_claim_events
+                (session_id, repository_id, task_id, attempt, claim_id, file_path,
+                 actor, action, details_json, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, UTC_TIMESTAMP(6))
+            """,
+            (
+                self.session_bytes,
+                claim["repository_id"],
+                claim["task_id"],
+                claim["attempt"],
+                claim.get("claim_id"),
+                claim["file_path"],
+                claim["owner"],
+                action,
+                _json(details),
+            ),
+        )
+
+    @staticmethod
+    def _edit_claim_dict(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "claim_id": row["claim_id"],
+            "repository_id": row["repository_id"],
+            "task_id": row["task_id"],
+            "attempt": row["attempt"],
+            "file_path": row["file_path"],
+            "file_path_hash": row["file_path_hash"],
+            "scope": row["scope"],
+            "owner": row["owner"],
+            "worktree_path": row["worktree_path"],
+            "branch": row["branch_name"],
+            "base_commit": row["base_commit"],
+            "base_blob_sha": row["base_blob_sha"],
+            "intent_summary": row["intent_summary"],
+            "patch_sha": row["patch_sha"],
+            "state": row["state"],
+            "ready_at": row["ready_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _worktree_dict(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "task_id": row["task_id"],
+            "attempt": row["attempt"],
+            "repository_id": row["repository_id"],
+            "repository_root": row["repository_root"],
+            "worktree_path": row["worktree_path"],
+            "path_hash": row["path_hash"],
+            "branch": row["branch_name"],
+            "base_commit": row["base_commit"],
+            "head_commit": row["head_commit"],
+            "owner": row["owner"],
+            "state": row["state"],
+            "last_error": row["last_error"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
     async def task_create(
         self,
         task_id: str,
@@ -227,13 +1688,22 @@ class Repository:
             or len(task_id) > 128
             or not plan_id
             or len(plan_id) > 128
-            or len(content_hash) != 64
             or (
                 parent_task_id is not None
                 and (not parent_task_id or len(parent_task_id) > 128)
             )
         ):
-            return {"status": "conflict", "reason": "invalid_input", "task_id": task_id}
+            return {
+                "status": "invalid_input",
+                "reason": "task_id, plan_id, and parent_task_id must be 1-128 characters when provided",
+                "task_id": task_id,
+            }
+        if not _is_sha256(content_hash):
+            return {
+                "status": "invalid_input",
+                "reason": "content_hash must be a 64-character lowercase SHA-256 digest; generate it with octopus_hash",
+                "task_id": task_id,
+            }
 
         async with db.pool.acquire() as conn:
             async with conn.cursor() as cur:

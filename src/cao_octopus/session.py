@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import time
+from pathlib import Path
 from typing import Optional
 
 import requests
@@ -89,4 +90,41 @@ async def resolve_session_incarnation(
     """
     return await asyncio.to_thread(
         _resolve_sync, terminal_id, timeout, base_url
+    )
+
+
+def _resolve_working_directory_sync(
+    terminal_id: str, timeout: float, base_url: Optional[str] = None
+) -> str:
+    if not TERMINAL_ID_RE.fullmatch(terminal_id):
+        raise ValueError("invalid terminal id")
+    api_url = base_url or _default_base_url()
+    url = f"{api_url}/terminals/{terminal_id}/working-directory"
+    try:
+        response = requests.get(url, timeout=timeout)
+    except requests.exceptions.ConnectionError as exc:
+        raise ValueError(f"could not reach CAO terminal API: {exc}") from exc
+    except requests.exceptions.Timeout as exc:
+        raise ValueError(f"CAO terminal API request timed out: {exc}") from exc
+    except requests.exceptions.RequestException as exc:
+        raise ValueError(f"CAO terminal API request failed: {exc}") from exc
+    if response.status_code == 404:
+        raise ValueError("terminal working directory not found")
+    response.raise_for_status()
+    data = response.json()
+    value = data.get("working_directory") if isinstance(data, dict) else None
+    if not isinstance(value, str) or not value:
+        raise ValueError("terminal working directory is missing")
+    path = Path(value).expanduser()
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError("terminal working directory is not an existing absolute directory")
+    return str(path.resolve())
+
+
+async def resolve_terminal_working_directory(
+    terminal_id: str, timeout: float, base_url: Optional[str] = None
+) -> str:
+    """Resolve the current CAO terminal pane's validated working directory."""
+    return await asyncio.to_thread(
+        _resolve_working_directory_sync, terminal_id, timeout, base_url
     )

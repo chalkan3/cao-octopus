@@ -6,6 +6,7 @@ ERROR_CODES = {
     "invalid_input": "Invalid tool input or arguments",
     "identity_unavailable": "CAO session identity unavailable",
     "not_found": "Requested resource not found",
+    "conflict": "Requested resource is currently locked or conflicts with another operation",
     "backend_error": "Backend/database operation failed",
     "invalid_response": "Malformed response from backend",
     "protocol_error": "Protocol or transport failure",

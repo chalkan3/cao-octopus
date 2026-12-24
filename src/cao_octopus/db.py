@@ -208,6 +208,37 @@ class Database:
                         (version,),
                     )
                 await conn.commit()
+        await self._ensure_worktree_schema_compatibility()
+
+    async def _ensure_worktree_schema_compatibility(self) -> None:
+        """Repair worktree tables created by older, incompatible migrations."""
+        async with self.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("SHOW COLUMNS FROM worktrees LIKE 'path_hash'")
+                path_hash_column = await cur.fetchone()
+                if path_hash_column is None:
+                    await cur.execute(
+                        "ALTER TABLE worktrees ADD COLUMN path_hash CHAR(64) NULL"
+                    )
+
+                if path_hash_column is None or path_hash_column[2] == "YES":
+                    await cur.execute(
+                        "UPDATE worktrees SET path_hash = SHA2(worktree_path, 256) "
+                        "WHERE path_hash IS NULL"
+                    )
+                    await cur.execute(
+                        "ALTER TABLE worktrees MODIFY COLUMN path_hash CHAR(64) NOT NULL"
+                    )
+
+                await cur.execute("SHOW COLUMNS FROM worktrees LIKE 'state'")
+                state_column = await cur.fetchone()
+                if state_column is None:
+                    raise RuntimeError("worktrees table is missing its state column")
+                if str(state_column[1]).lower().startswith("enum("):
+                    await cur.execute(
+                        "ALTER TABLE worktrees MODIFY COLUMN state VARCHAR(24) NOT NULL"
+                    )
+            await conn.commit()
 
     async def disconnect(self) -> None:
         if self._pool is not None:

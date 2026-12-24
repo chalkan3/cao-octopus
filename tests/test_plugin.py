@@ -4,6 +4,7 @@ import tomllib
 from pathlib import Path
 import sys
 import types
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +43,23 @@ EXPECTED_TOOLS = {
     "octopus_analytics_diff",
     "octopus_plan_get",
     "octopus_plan_upsert",
+    "octopus_repository_prepare",
+    "octopus_task_start",
+    "octopus_worktree_create",
+    "octopus_worktree_commit",
+    "octopus_worktree_status",
+    "octopus_worktree_list",
+    "octopus_worktree_cleanup",
+    "octopus_edit_conflicts",
+    "octopus_edit_history",
+    "octopus_edit_claim_release",
+    "octopus_edit_lease_acquire",
+    "octopus_edit_lease_renew",
+    "octopus_edit_lease_release",
+    "octopus_worktree_conflict_check",
+    "octopus_worktree_integration_queue",
+    "octopus_worktree_integrate",
+    "octopus_dolt_checkpoint",
     "octopus_task_list",
     "octopus_task_get",
     "octopus_task_create",
@@ -77,7 +95,7 @@ def test_packaged_migrations_are_available(monkeypatch):
     monkeypatch.delenv("OCTOPUS_MIGRATIONS_DIR", raising=False)
     migrations = _migrations_directory()
     assert migrations == Path(__file__).resolve().parents[1] / "src/cao_octopus/migrations"
-    assert len(list(migrations.glob("*.sql"))) == 9
+    assert len(list(migrations.glob("*.sql"))) == 12
 
 
 def test_aiomysql_escapes_binary_session_parameters():
@@ -258,6 +276,39 @@ def test_lifecycle_wrappers_route_to_guarded():
 
     session_id = "a" * 32
     calls = [
+        ("octopus_repository_prepare", {"session_id": session_id, "paths": ["app.py"], "message": "baseline"}),
+        ("octopus_task_start", {"session_id": session_id, "task_id": "t", "owner": "worker"}),
+        ("octopus_worktree_create", {"session_id": session_id, "task_id": "t", "owner": "worker"}),
+        ("octopus_worktree_commit", {"session_id": session_id, "task_id": "t", "owner": "worker",
+                                     "paths": ["app.py"], "message": "add route",
+                                     "lease_tokens": {}, "fencing_tokens": {}}),
+        ("octopus_edit_conflicts", {"session_id": session_id, "task_id": "t", "attempt": 1}),
+        ("octopus_edit_history", {"session_id": session_id, "task_id": "t",
+                                  "attempt": 1, "limit": 20}),
+        ("octopus_edit_claim_release", {"session_id": session_id, "task_id": "t",
+                                        "owner": "worker", "file_path": "app.py",
+                                        "reason": ""}),
+        ("octopus_edit_lease_acquire", {"session_id": session_id, "task_id": "t",
+                                        "owner": "worker", "file_path": "app.py",
+                                        "ttl_seconds": 60, "intent_summary": "edit"}),
+        ("octopus_edit_lease_renew", {"session_id": session_id, "task_id": "t",
+                                      "owner": "worker", "file_path": "app.py",
+                                      "lease_token": "token", "fencing_token": 1,
+                                      "ttl_seconds": 60}),
+        ("octopus_edit_lease_release", {"session_id": session_id, "task_id": "t",
+                                        "owner": "worker", "file_path": "app.py",
+                                        "lease_token": "token", "fencing_token": 1}),
+        ("octopus_worktree_conflict_check", {"session_id": session_id, "task_id": "t",
+                                             "attempt": 1, "target_branch": "main"}),
+        ("octopus_worktree_integration_queue", {"session_id": session_id, "task_id": "t",
+                                                "attempt": 1, "limit": 20}),
+        ("octopus_worktree_integrate", {"session_id": session_id, "task_id": "t",
+                                        "owner": "supervisor", "target_branch": "main"}),
+        ("octopus_dolt_checkpoint", {"session_id": session_id, "plan_id": "p",
+                                     "message": "checkpoint"}),
+        ("octopus_worktree_status", {"session_id": session_id, "task_id": "t", "attempt": 1}),
+        ("octopus_worktree_list", {"session_id": session_id, "task_id": "t", "limit": 5}),
+        ("octopus_worktree_cleanup", {"session_id": session_id, "task_id": "t", "attempt": 1}),
         ("octopus_analytics_ingest", {"session_id": session_id, "plan_id": "p"}),
         ("octopus_analytics_asof", {"table": "runs", "selector": {"kind": "branch", "name": "main"}, "limit": 10}),
         ("octopus_analytics_diff", {"table": "runs", "from_ref": "main~1", "to_ref": "main", "limit": 20}),
@@ -281,6 +332,335 @@ def test_lifecycle_wrappers_route_to_guarded():
         asyncio.run(mcp.tools[name](**arguments))
 
     assert seen == [(name, args) for name, args in calls]
+
+
+def test_plan_upsert_exposes_hash_validation_error():
+    class InvalidPlanRepository:
+        async def plan_upsert(self, *_args):
+            return {
+                "status": "invalid_input",
+                "reason": "content_hash must be a 64-character lowercase SHA-256 digest; generate it with octopus_hash",
+            }
+
+    result = asyncio.run(
+        OctopusPlugin()._plan_upsert(
+            InvalidPlanRepository(),
+            {
+                "plan_id": "plan",
+                "run_id": None,
+                "expected_version": 0,
+                "step_ids": [],
+                "recovery_policy": {},
+                "resolved_inputs": {},
+                "content_hash": "{}",
+            },
+        )
+    )
+
+    assert result["error"]["code"] == "invalid_input"
+    assert "generate it with octopus_hash" in result["error"]["message"]
+
+
+def test_task_create_reports_missing_plan_as_not_found():
+    class MissingPlanRepository:
+        async def task_create(self, *_args):
+            return {"status": "invalid_reference", "reference": "plan"}
+
+    result = asyncio.run(
+        OctopusPlugin()._task_create(
+            MissingPlanRepository(),
+            {
+                "task_id": "task-health",
+                "plan_id": "plan",
+                "content_hash": "a" * 64,
+                "payload": {},
+            },
+        )
+    )
+
+    assert result["error"]["code"] == "not_found"
+    assert result["error"]["message"] == "plan not found in the current plan session"
+
+
+def test_task_start_claims_once_and_recovers_the_same_worktree(monkeypatch, tmp_path):
+    from cao_octopus.worktrees import create_initial_commit
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    (repo_root / "app.py").write_text("print('base')\n", encoding="utf-8")
+    create_initial_commit(
+        repo_root, ["app.py"], "baseline", "Octopus", "octopus@localhost"
+    )
+    monkeypatch.setenv("CAO_TERMINAL_ID", "1234abcd")
+    monkeypatch.setenv("OCTOPUS_WORKTREE_ROOT", str(tmp_path / "worktrees"))
+
+    async def session_id(*_args):
+        return "a" * 32
+
+    async def working_directory(*_args):
+        return str(repo_root)
+
+    monkeypatch.setattr("cao_octopus.plugin.resolve_session_incarnation", session_id)
+    monkeypatch.setattr(
+        "cao_octopus.plugin.resolve_terminal_working_directory", working_directory
+    )
+
+    class FakeTaskRepository:
+        session = "a" * 32
+
+        def __init__(self):
+            self.task = {
+                "task_id": "task",
+                "plan_id": "plan",
+                "status": "pending",
+                "owner": None,
+                "attempts": 0,
+                "content_hash": "b" * 64,
+                "payload": {
+                    "instructions": "edit app.py",
+                    "edit_intents": [
+                        {
+                            "file_path": "app.py",
+                            "scope": "route:health",
+                            "intent_summary": "Add health route",
+                        }
+                    ],
+                },
+                "lease_until": None,
+            }
+            self.worktree = None
+            self.claim_calls = 0
+            self.edit_claims = []
+
+        async def task_get(self, _task_id):
+            return dict(self.task)
+
+        async def task_claim(self, task_id, owner, _status, _old_hash, _new_hash):
+            self.claim_calls += 1
+            self.task.update(
+                {
+                    "status": "leased",
+                    "owner": owner,
+                    "attempts": 1,
+                    "lease_until": datetime.now(timezone.utc) + timedelta(minutes=1),
+                }
+            )
+            return True
+
+        async def worktree_get(self, _task_id, _attempt):
+            return dict(self.worktree) if self.worktree else None
+
+        async def worktree_reserve(self, *args):
+            (
+                task_id,
+                attempt,
+                repository_id,
+                repository_root,
+                worktree_path,
+                path_hash,
+                branch,
+                base_commit,
+                owner,
+            ) = args
+            self.worktree = {
+                "task_id": task_id,
+                "attempt": attempt,
+                "repository_id": repository_id,
+                "repository_root": repository_root,
+                "worktree_path": worktree_path,
+                "path_hash": path_hash,
+                "branch": branch,
+                "base_commit": base_commit,
+                "owner": owner,
+                "state": "preparing",
+            }
+            return {"status": "ok"}
+
+        async def worktree_mark_ready(self, _task_id, _attempt, head_commit):
+            self.worktree["state"] = "ready"
+            self.worktree["head_commit"] = head_commit
+            return True
+
+        async def worktree_mark_error(self, _task_id, _attempt, _message):
+            self.worktree["state"] = "error"
+
+        async def edit_claim_register_many(self, claims):
+            self.edit_claims.extend(claims)
+            return {"status": "ok", "claims": claims}
+
+        async def edit_claim_conflicts(self, _task_id, _attempt, _repository_id):
+            return []
+
+    repository = FakeTaskRepository()
+    plugin = OctopusPlugin()
+    arguments = {"task_id": "task", "owner": "worker"}
+
+    first = asyncio.run(plugin._task_start(repository, arguments))
+    second = asyncio.run(plugin._task_start(repository, arguments))
+
+    assert first["ok"] is True
+    assert second["ok"] is True
+    assert first["data"]["worktree"]["worktree_path"] == second["data"]["worktree"]["worktree_path"]
+    assert first["data"]["edit_claims"][0]["file_path"] == "app.py"
+    assert first["data"]["edit_claims"][0]["scope"] == "route:health"
+    assert len(first["data"]["edit_claims"][0]["base_blob_sha"]) == 64
+    assert first["data"]["edit_overlaps"] == []
+    assert repository.claim_calls == 1
+
+
+def test_task_start_initializes_git_but_does_not_claim_without_baseline_commit(
+    monkeypatch, tmp_path
+):
+    repo_root = tmp_path / "empty-git"
+    repo_root.mkdir()
+    (repo_root / "app.py").write_text("print('base')\n", encoding="utf-8")
+    monkeypatch.setenv("CAO_TERMINAL_ID", "1234abcd")
+
+    async def session_id(*_args):
+        return "a" * 32
+
+    async def working_directory(*_args):
+        return str(repo_root)
+
+    monkeypatch.setattr("cao_octopus.plugin.resolve_session_incarnation", session_id)
+    monkeypatch.setattr(
+        "cao_octopus.plugin.resolve_terminal_working_directory", working_directory
+    )
+
+    class PendingTaskRepository:
+        session = "a" * 32
+
+        def __init__(self):
+            self.claim_calls = 0
+
+        async def task_get(self, _task_id):
+            return {
+                "task_id": "task",
+                "plan_id": "plan",
+                "status": "pending",
+                "owner": None,
+                "attempts": 0,
+                "content_hash": "b" * 64,
+                "payload": {},
+                "lease_until": None,
+            }
+
+        async def task_claim(self, *_args):
+            self.claim_calls += 1
+            return True
+
+    repository = PendingTaskRepository()
+    result = asyncio.run(
+        OctopusPlugin()._task_start(
+            repository, {"task_id": "task", "owner": "worker"}
+        )
+    )
+
+    assert result["ok"] is False
+    assert "octopus_repository_prepare" in result["error"]["message"]
+    assert repository.claim_calls == 0
+    assert (repo_root / ".git").is_dir()
+
+
+def test_task_success_requires_committed_claims_and_released_owned_leases():
+    class TransitionRepository:
+        session = "a" * 32
+
+        def __init__(self, claim_state, leases):
+            self.claim_state = claim_state
+            self.leases = leases
+            self.transition_calls = 0
+
+        async def task_get(self, _task_id):
+            return {
+                "task_id": "task",
+                "status": "leased",
+                "owner": "worker",
+                "attempts": 1,
+                "lease_until": datetime.now(timezone.utc) + timedelta(minutes=1),
+            }
+
+        async def worktree_get(self, _task_id, _attempt):
+            return {"repository_id": "repo"}
+
+        async def edit_claims_for_task(self, _task_id, _attempt):
+            return [
+                {
+                    "file_path": "app.py",
+                    "file_path_hash": "c" * 64,
+                    "state": self.claim_state,
+                }
+            ]
+
+        async def edit_active_file_leases(self, _repository_id, _path_hashes):
+            return self.leases
+
+        async def task_transition(self, *_args):
+            self.transition_calls += 1
+            return {"status": "succeeded", "task_id": "task"}
+
+    arguments = {
+        "task_id": "task",
+        "owner": "worker",
+        "observed_hash": "b" * 64,
+        "content_hash": "d" * 64,
+        "success": True,
+        "error": "",
+    }
+    pending = TransitionRepository("in_progress", [])
+    result = asyncio.run(OctopusPlugin()._task_transition(pending, arguments))
+    assert result["error"]["code"] == "conflict"
+    assert pending.transition_calls == 0
+
+    own_lease = TransitionRepository(
+        "ready_to_merge",
+        [
+            {
+                "session_id": "a" * 32,
+                "task_id": "task",
+                "attempt": 1,
+                "owner": "worker",
+                "file_path": "app.py",
+            }
+        ],
+    )
+    result = asyncio.run(OctopusPlugin()._task_transition(own_lease, arguments))
+    assert result["error"]["code"] == "conflict"
+    assert own_lease.transition_calls == 0
+
+    other_lease = TransitionRepository(
+        "ready_to_merge",
+        [
+            {
+                "session_id": "a" * 32,
+                "task_id": "other-task",
+                "attempt": 1,
+                "owner": "other-worker",
+                "file_path": "app.py",
+            }
+        ],
+    )
+    result = asyncio.run(OctopusPlugin()._task_transition(other_lease, arguments))
+    assert result["ok"] is True
+    assert other_lease.transition_calls == 1
+
+
+def test_cleanup_cannot_remove_worktree_before_claim_integration():
+    class CleanupRepository:
+        async def task_get(self, _task_id):
+            return {"task_id": "task", "status": "succeeded", "attempts": 1}
+
+        async def edit_claims_for_task(self, _task_id, _attempt):
+            return [{"file_path": "app.py", "state": "ready_to_merge"}]
+
+    result = asyncio.run(
+        OctopusPlugin()._worktree_cleanup(
+            CleanupRepository(), {"task_id": "task", "attempt": 1}
+        )
+    )
+
+    assert result["error"]["code"] == "conflict"
+    assert "integrate or release" in result["error"]["message"]
 
 
 def test_scoped_tools_require_and_use_explicit_session_capability(monkeypatch):

@@ -1,4 +1,7 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from cao_octopus.db import db
 from cao_octopus.repository import Repository
@@ -24,6 +27,8 @@ class FakeCursor:
 
         if "from plans" in normalized:
             self._row = self.connection.plans.get((params[0], params[1]))
+        elif normalized.startswith("insert ignore into plans"):
+            self.rowcount = int((params[0], params[1]) not in self.connection.plans)
         elif normalized.startswith("select") and "from tasks" in normalized:
             self._row = self.connection.tasks.get((params[0], params[1]))
         elif normalized.startswith("insert into tasks"):
@@ -117,8 +122,124 @@ class AnalyticsConnection:
         return AnalyticsCursor(self)
 
 
+class CommitGuardCursor:
+    def __init__(self, connection):
+        self.connection = connection
+        self.rowcount = 0
+        self._rows = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return None
+
+    async def execute(self, query, params=None):
+        normalized = " ".join(query.lower().split())
+        self.connection.queries.append((normalized, params))
+        self._rows = []
+        self.rowcount = 0
+        if normalized.startswith("select session_id, file_path, file_path_hash"):
+            hashes = set(params[1:])
+            self._rows = [
+                row
+                for row in self.connection.leases
+                if row["repository_id"] == params[0]
+                and row["file_path_hash"] in hashes
+                and row["state"] == "active"
+                and row["active"]
+            ]
+        elif normalized.startswith("update file_leases"):
+            self.connection.lease_updates.append(params)
+            self.rowcount = 1
+        elif normalized.startswith("insert into edit_claim_events"):
+            self.connection.events.append(params)
+
+    async def fetchall(self):
+        return self._rows
+
+
+class CommitGuardConnection:
+    def __init__(self, leases=()):
+        self.leases = list(leases)
+        self.queries = []
+        self.lease_updates = []
+        self.events = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return None
+
+    def cursor(self, *_):
+        return CommitGuardCursor(self)
+
+
 def _install_fake_database(monkeypatch, connection):
     monkeypatch.setattr(db, "_pool", FakePool(connection))
+
+
+def test_plan_upsert_creates_at_version_zero_with_sha256_hash(monkeypatch):
+    session = bytes.fromhex("a" * 32)
+    connection = FakeConnection()
+    _install_fake_database(monkeypatch, connection)
+
+    result = asyncio.run(
+        Repository("a" * 32).plan_upsert(
+            "plan",
+            "run",
+            0,
+            ["step-health", "step-version"],
+            {"on_step_failure": "stop"},
+            {},
+            "b" * 64,
+        )
+    )
+
+    assert result == {
+        "status": "ok",
+        "session_id": "a" * 32,
+        "plan_id": "plan",
+        "version": 1,
+    }
+    insert_query, params = next(
+        item for item in connection.queries if item[0].startswith("insert ignore into plans")
+    )
+    assert "insert ignore into plans" in insert_query
+    assert params[:3] == (session, "plan", "run")
+    assert params[-1] == "b" * 64
+
+
+@pytest.mark.parametrize(
+    ("expected_version", "content_hash", "reason"),
+    [
+        (-1, "a" * 64, "expected_version must be 0"),
+        (0, "{}", "content_hash must be a 64-character lowercase SHA-256 digest"),
+    ],
+)
+def test_plan_upsert_reports_invalid_input_instead_of_version_conflict(
+    expected_version, content_hash, reason
+):
+    result = asyncio.run(
+        Repository("a" * 32).plan_upsert(
+            "plan", None, expected_version, [], {}, {}, content_hash
+        )
+    )
+
+    assert result["status"] == "invalid_input"
+    assert reason in result["reason"]
+
+
+def test_task_create_reports_invalid_content_hash_before_database_access():
+    result = asyncio.run(
+        Repository("a" * 32).task_create(
+            "task", "plan", "{}", {"instructions": "work"}, None
+        )
+    )
+
+    assert result["status"] == "invalid_input"
+    assert "content_hash must be a 64-character lowercase SHA-256 digest" in result["reason"]
 
 
 def test_analytics_ingest_records_session_scoped_plan_snapshot(monkeypatch):
@@ -355,3 +476,83 @@ def test_task_history_filters_audit_events_by_session(monkeypatch):
     audit_query, params = connection.queries[1]
     assert "where session_id = %s and target = %s" in audit_query
     assert params == (session, "task", 10)
+
+
+def test_edit_commit_guard_requires_matching_fencing_token_and_extends_lease(monkeypatch):
+    session = bytes.fromhex("a" * 32)
+    path_hash = "c" * 64
+    connection = CommitGuardConnection(
+        leases=[
+            {
+                "session_id": session,
+                "repository_id": "repo",
+                "file_path": "app.py",
+                "file_path_hash": path_hash,
+                "task_id": "task",
+                "attempt": 1,
+                "owner": "worker",
+                "lease_token": "d" * 32,
+                "fencing_token": 3,
+                "lease_expires_at": datetime.now(timezone.utc) + timedelta(minutes=1),
+                "state": "active",
+                "active": True,
+            }
+        ]
+    )
+    _install_fake_database(monkeypatch, connection)
+
+    allowed = asyncio.run(
+        Repository("a" * 32).edit_commit_guard(
+            "repo",
+            "task",
+            1,
+            "worker",
+            [{"file_path": "app.py", "file_path_hash": path_hash}],
+            {"app.py": "d" * 32},
+            {"app.py": 3},
+            set(),
+        )
+    )
+    assert allowed == {"status": "ok"}
+    assert len(connection.lease_updates) == 1
+    assert len(connection.events) == 1
+    assert connection.events[0][7] == "lease_extended_for_commit"
+
+    stale = asyncio.run(
+        Repository("a" * 32).edit_commit_guard(
+            "repo",
+            "task",
+            1,
+            "worker",
+            [{"file_path": "app.py", "file_path_hash": path_hash}],
+            {"app.py": "d" * 32},
+            {"app.py": 2},
+            set(),
+        )
+    )
+    assert stale["status"] == "conflict"
+    assert stale["reason"] == "file_lease_required"
+
+
+def test_edit_commit_guard_requires_requested_file_lease(monkeypatch):
+    connection = CommitGuardConnection()
+    _install_fake_database(monkeypatch, connection)
+
+    result = asyncio.run(
+        Repository("a" * 32).edit_commit_guard(
+            "repo",
+            "task",
+            1,
+            "worker",
+            [{"file_path": "app.py", "file_path_hash": "c" * 64}],
+            {},
+            {},
+            {"app.py"},
+        )
+    )
+
+    assert result == {
+        "status": "conflict",
+        "reason": "required_file_lease_missing",
+        "file_path": "app.py",
+    }

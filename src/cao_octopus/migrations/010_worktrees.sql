@@ -1,0 +1,21 @@
+CREATE TABLE IF NOT EXISTS worktrees (
+    session_id VARBINARY(32) NOT NULL,
+    task_id VARCHAR(128) NOT NULL,
+    attempt INT UNSIGNED NOT NULL,
+    repository_id CHAR(64) NOT NULL,
+    repository_root VARCHAR(1024) NOT NULL,
+    worktree_path VARCHAR(1024) NOT NULL,
+    path_hash CHAR(64) NOT NULL,
+    branch_name VARCHAR(128) NOT NULL,
+    base_commit CHAR(40) NOT NULL,
+    head_commit CHAR(40),
+    owner VARCHAR(128) NOT NULL,
+    state VARCHAR(24) NOT NULL,
+    last_error TEXT,
+    created_at DATETIME(6) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (session_id, task_id, attempt),
+    UNIQUE KEY worktrees_path_hash (path_hash),
+    UNIQUE KEY worktrees_repository_branch (repository_id, branch_name),
+    INDEX worktrees_session_task (session_id, task_id, updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
