@@ -40,6 +40,7 @@ SESSION_SCOPED_TOOLS = {
     "octopus_task_get",
     "octopus_analytics_log",
     "octopus_analytics_outcomes",
+    "octopus_analytics_ingest",
     "octopus_analytics_asof",
     "octopus_analytics_diff",
 }
@@ -55,6 +56,7 @@ EXPLICIT_SESSION_TOOLS = {
     "octopus_task_transition",
     "octopus_task_history",
     "octopus_session_timeline",
+    "octopus_analytics_ingest",
 }
 
 _TERMINAL_ID_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -89,6 +91,17 @@ class OctopusPlugin(CaoPlugin):
             """Read recent Octopus analytics outcomes."""
             return await self._guarded(
                 "octopus_analytics_outcomes", self._analytics_outcomes, {"limit": limit}
+            )
+
+        @mcp.tool()
+        async def octopus_analytics_ingest(
+            session_id: str, plan_id: str
+        ) -> dict[str, object]:
+            """Record an idempotent analytics snapshot from a session-scoped plan."""
+            return await self._guarded(
+                "octopus_analytics_ingest",
+                self._analytics_ingest,
+                {"session_id": session_id, "plan_id": plan_id},
             )
 
         @mcp.tool()
@@ -411,6 +424,19 @@ class OctopusPlugin(CaoPlugin):
         self, repo: Repository, arguments: dict[str, Any]
     ) -> dict[str, Any]:
         data = await repo.analytics_outcomes(int(arguments.get("limit", 100)))
+        return errors.success(data)
+
+    async def _analytics_ingest(
+        self, repo: Repository, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        data = await repo.analytics_ingest(arguments["plan_id"])
+        status = data.get("status")
+        if status == "not_found":
+            return errors.error("not_found", "plan not found in this session")
+        if status == "no_tasks":
+            return errors.error("not_found", "plan has no tasks to ingest")
+        if status == "invalid_input":
+            return errors.error("invalid_input", "plan_id is invalid")
         return errors.success(data)
 
     async def _analytics_asof(

@@ -37,6 +37,7 @@ EXPECTED_TOOLS = {
     "octopus_status",
     "octopus_analytics_log",
     "octopus_analytics_outcomes",
+    "octopus_analytics_ingest",
     "octopus_analytics_asof",
     "octopus_analytics_diff",
     "octopus_plan_get",
@@ -257,6 +258,7 @@ def test_lifecycle_wrappers_route_to_guarded():
 
     session_id = "a" * 32
     calls = [
+        ("octopus_analytics_ingest", {"session_id": session_id, "plan_id": "p"}),
         ("octopus_analytics_asof", {"table": "runs", "selector": {"kind": "branch", "name": "main"}, "limit": 10}),
         ("octopus_analytics_diff", {"table": "runs", "from_ref": "main~1", "to_ref": "main", "limit": 20}),
         ("octopus_plan_get", {"id": "p", "session_id": session_id}),
@@ -323,6 +325,18 @@ def test_scoped_tools_reject_invalid_session_capability(session_id):
 
     result = asyncio.run(
         OctopusPlugin()._guarded("octopus_task_get", _noop_handler, arguments)
+    )
+
+    assert result["error"]["code"] == "invalid_input"
+
+
+def test_analytics_ingest_requires_explicit_session_capability():
+    result = asyncio.run(
+        OctopusPlugin()._guarded(
+            "octopus_analytics_ingest",
+            _noop_handler,
+            {"plan_id": "plan"},
+        )
     )
 
     assert result["error"]["code"] == "invalid_input"

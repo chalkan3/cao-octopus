@@ -129,6 +129,9 @@ supervisor):
   `task_id` and `session_id`. Do not assign a worker with only a task ID.
 - The worker must use the supplied `session_id` for task read, claim, renew,
   list, and transition calls. Do not claim a worker's task as the supervisor.
+- After the plan's tasks have reached their final states, call
+  `octopus_analytics_ingest` with that plan's `session_id` and `plan_id`.
+  It snapshots persisted state, is safe to retry, and does not invent scores.
 - If the capability is missing or an Octopus call fails, do not assign or
   continue through another workflow; stop and report the error.
 - Treat `session_id` as a bearer capability. Share it only with the worker
@@ -156,6 +159,9 @@ Append this block to `developer.md` (or the profile used by assigned workers):
   supervisor-provided capability; that may select a different task namespace.
 - If the assignment has no `session_id`, do not start the work or edit files.
   Ask the supervisor to resend the assignment with the capability.
+- Do not invent or manually report analytics. Complete the task lifecycle
+  transition; the supervisor ingests the plan's persisted task states after
+  the workers finish.
 - If an Octopus call fails, stop and report the error; do not continue using a
   separate task file or another workflow.
 - Treat `session_id` as a bearer capability and do not share it outside the
@@ -232,6 +238,9 @@ has finished.
 - **Status:** `octopus_status` reports Octopus and Dolt health.
 - **Analytics:** `octopus_analytics_log` reads the bounded log;
   `octopus_analytics_outcomes` reads recent outcomes.
+  `octopus_analytics_ingest(session_id, plan_id)` explicitly snapshots the
+  persisted tasks for one plan into the analytics tables. It is idempotent
+  and can be repeated after task state changes; it records no score.
 - **Plans:** `octopus_plan_get` reads a plan; `octopus_plan_upsert` creates
   or compare-and-swap updates one.
 - **Tasks:** `octopus_task_list` and `octopus_task_get` read tasks;
@@ -249,6 +258,13 @@ has finished.
 Migration 007 adds `tasks.payload_json`. Existing tasks may have no payload;
 new task creation requires an object no larger than 64 KiB. Task reads remain
 scoped to the explicitly supplied session capability.
+Analytics tables are separate from task records and stay empty until populated.
+Call `octopus_analytics_ingest` with the plan's `session_id` and `plan_id` to
+record a run, one step per persisted task, and outcomes for terminal tasks.
+It derives success only from `succeeded`/`dead` task states, leaves score
+unset, and can be safely retried. The analytics read tools expose aggregate
+records globally; generated IDs are opaque and do not expose task IDs,
+payloads, or the session capability.
 
 ## Verify the setup
 
@@ -274,10 +290,10 @@ These checks do not prove every Octopus MVP gate.
 ## Scope and limitations
 
 The plugin exposes status, analytics, plans, task lifecycle, and hash tools
-only. Terminal and memory operations are unsupported. Octopus sync is bounded
-and partial: it reads at most one page per supported source and does not
-advance durable cursors or perform deletions. Branch/merge and other
-operations not listed above are unavailable through this plugin.
+only. Terminal and memory operations are unsupported. External mirror sync is
+not implemented here; `octopus_analytics_ingest` is the explicit task-to-
+analytics snapshot operation. Branch/merge and other operations not listed
+above are unavailable through this plugin.
 
 ### Session ownership
 

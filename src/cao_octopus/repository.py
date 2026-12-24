@@ -849,6 +849,159 @@ class Repository:
             "freshness_source_watermarks": [],
         }
 
+    async def analytics_ingest(self, plan_id: str) -> dict[str, Any]:
+        if not plan_id or len(plan_id) > 128:
+            return {"status": "invalid_input"}
+
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        SELECT run_id, created_at
+                        FROM plans
+                        WHERE session_id = %s AND plan_id = %s
+                        FOR UPDATE
+                        """,
+                        (self.session_bytes, plan_id),
+                    )
+                    plan = await cur.fetchone()
+                    if plan is None:
+                        await cur.execute("ROLLBACK")
+                        return {"status": "not_found", "plan_id": plan_id}
+
+                    await cur.execute(
+                        """
+                        SELECT task_id, status, content_hash, updated_at
+                        FROM tasks
+                        WHERE session_id = %s AND plan_id = %s
+                        ORDER BY task_id ASC
+                        FOR UPDATE
+                        """,
+                        (self.session_bytes, plan_id),
+                    )
+                    tasks = await cur.fetchall()
+                    if not tasks:
+                        await cur.execute("ROLLBACK")
+                        return {"status": "no_tasks", "plan_id": plan_id}
+
+                    statuses = [str(task["status"]) for task in tasks]
+                    if all(status == "succeeded" for status in statuses):
+                        run_state = "succeeded"
+                    elif any(status == "dead" for status in statuses):
+                        run_state = "failed"
+                    else:
+                        run_state = "running"
+
+                    run_identity = _json([plan["run_id"], plan_id]).encode()
+                    run_id = _analytics_scoped_id(
+                        "run", self.session_bytes, run_identity
+                    )
+                    snapshot = [
+                        (task["task_id"], task["status"], task["content_hash"])
+                        for task in tasks
+                    ]
+                    run_hash = hashlib.sha256(_json(snapshot).encode()).hexdigest()
+                    updated_at = max(task["updated_at"] for task in tasks)
+
+                    await cur.execute(
+                        """
+                        INSERT INTO runs
+                            (run_id, state, created_at, updated_at, content_hash)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON DUPLICATE KEY UPDATE
+                            state = VALUES(state),
+                            updated_at = VALUES(updated_at),
+                            content_hash = VALUES(content_hash)
+                        """,
+                        (run_id, run_state, plan["created_at"], updated_at, run_hash),
+                    )
+
+                    outcome_count = 0
+                    for task in tasks:
+                        status = str(task["status"])
+                        terminal = status in {"succeeded", "dead"}
+                        step_state = "failed" if status == "dead" else status
+                        step_outcome = (
+                            "executed" if status == "succeeded"
+                            else "halted" if status == "dead"
+                            else None
+                        )
+                        step_id = _analytics_scoped_id(
+                            "step", self.session_bytes, task["task_id"].encode()
+                        )
+                        outcome_hash = hashlib.sha256(
+                            _json([status, task["content_hash"]]).encode()
+                        ).hexdigest() if terminal else None
+
+                        await cur.execute(
+                            """
+                            INSERT INTO steps
+                                (run_id, step_id, state, outcome, step_hash,
+                                 script_hash, outcome_hash, output_json, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, NULL, %s, NULL, %s)
+                            ON DUPLICATE KEY UPDATE
+                                state = VALUES(state),
+                                outcome = VALUES(outcome),
+                                step_hash = VALUES(step_hash),
+                                outcome_hash = VALUES(outcome_hash),
+                                output_json = VALUES(output_json),
+                                updated_at = VALUES(updated_at)
+                            """,
+                            (
+                                run_id,
+                                step_id,
+                                step_state,
+                                step_outcome,
+                                task["content_hash"],
+                                outcome_hash,
+                                task["updated_at"],
+                            ),
+                        )
+
+                        if terminal:
+                            outcome_id = _analytics_scoped_id(
+                                "outcome",
+                                self.session_bytes,
+                                task["task_id"].encode(),
+                            )
+                            await cur.execute(
+                                """
+                                INSERT INTO outcomes
+                                    (outcome_id, run_id, success, score, created_at,
+                                     content_hash, session_name, workflow_name,
+                                     agent_profile, source_terminal_id)
+                                VALUES (%s, %s, %s, NULL, %s, %s, NULL, NULL, NULL, NULL)
+                                ON DUPLICATE KEY UPDATE
+                                    run_id = VALUES(run_id),
+                                    success = VALUES(success),
+                                    created_at = VALUES(created_at),
+                                    content_hash = VALUES(content_hash)
+                                """,
+                                (
+                                    outcome_id,
+                                    run_id,
+                                    status == "succeeded",
+                                    task["updated_at"],
+                                    outcome_hash,
+                                ),
+                            )
+                            outcome_count += 1
+
+                    await cur.execute("COMMIT")
+                    return {
+                        "status": "ok",
+                        "plan_id": plan_id,
+                        "run_id": run_id,
+                        "state": run_state,
+                        "step_count": len(tasks),
+                        "outcome_count": outcome_count,
+                    }
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
     # ------------------------------------------------------------------ analytics asof
 
     async def analytics_asof(
@@ -1005,6 +1158,11 @@ def _valid_diff_ref(value: str) -> bool:
     if any(c in forbidden or ord(c) < 32 for c in value):
         return False
     return True
+
+
+def _analytics_scoped_id(kind: str, session_id: bytes, identity: bytes) -> str:
+    digest = hashlib.sha256(session_id + b"\0" + identity).hexdigest()
+    return f"cao-octopus-{kind}-{digest}"
 
 
 def _analytics_table_meta(table: str) -> tuple[str, str, list[str]]:
