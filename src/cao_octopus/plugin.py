@@ -13,9 +13,12 @@ import logging
 import math
 import os
 import re
+import tempfile
 import secrets
+import subprocess
 import requests
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from cli_agent_orchestrator.plugins import CaoPlugin
@@ -34,6 +37,7 @@ from .worktrees import (
     commit_worktree_paths,
     create_initial_commit,
     create_task_worktree,
+    create_scratch_worktree,
     ensure_repository,
     inspect_worktree,
     check_merge_conflicts,
@@ -42,6 +46,7 @@ from .worktrees import (
     normalize_repo_path,
     patch_hash,
     remove_clean_worktree,
+    remove_scratch_worktree,
     worktree_identity,
 )
 
@@ -486,6 +491,8 @@ class OctopusPlugin(CaoPlugin):
             recovery_policy: dict[str, Any],
             resolved_inputs: dict[str, Any],
             content_hash: str,
+            verify_cmd: str | None = None,
+            verify_timeout_seconds: int | None = None,
         ) -> dict[str, object]:
             """Create/update a plan using version 0 or the current version and an octopus_hash digest."""
             return await self._guarded(
@@ -500,6 +507,8 @@ class OctopusPlugin(CaoPlugin):
                     "recovery_policy": recovery_policy,
                     "resolved_inputs": resolved_inputs,
                     "content_hash": content_hash,
+                    "verify_cmd": verify_cmd,
+                    "verify_timeout_seconds": verify_timeout_seconds,
                 },
             )
 
@@ -1769,7 +1778,106 @@ class OctopusPlugin(CaoPlugin):
                 "Git found merge conflicts in: "
                 + (", ".join(merge_check["conflict_paths"]) or "the task branch"),
             )
-        await repo.edit_claim_set_state(
+
+        # ------------------------------------------------------------------ verification gate
+        plan = await repo.plan_get(task["plan_id"])
+        verify_cmd = plan.get("verify_cmd") if plan else None
+        verify_timeout = (
+            plan.get("verify_timeout_seconds") if plan else None
+        ) or 300
+        verification_scratch: Optional[Path] = None
+        if verify_cmd:
+            scratch_path = (
+                Path(tempfile.gettempdir()).resolve()
+                / "cao-octopus-scratch"
+                / record["repository_id"][:16]
+                / f"verify-{task['task_id']}-{attempt}"
+            )
+            try:
+                scratch_info = await asyncio.to_thread(
+                    create_scratch_worktree,
+                    record["repository_root"],
+                    scratch_path,
+                    target_branch,
+                    repository.head_commit,
+                )
+                verification_scratch = scratch_info.path
+                # Bring the candidate branch into the scratch worktree so the
+                # gate runs against the exact combined state.
+                merge_proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [
+                        "git",
+                        "-C",
+                        str(scratch_info.path),
+                        "merge",
+                        "--no-commit",
+                        "--no-ff",
+                        record["branch"],
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=verify_timeout,
+                )
+                if merge_proc.returncode != 0:
+                    await repo.task_mark_verification_failed(
+                        task["task_id"],
+                        owner,
+                        merge_proc.returncode,
+                        None,
+                        merge_proc.stdout,
+                        merge_proc.stderr,
+                    )
+                    return errors.error(
+                        "conflict",
+                        "verification gate scratch merge failed: "
+                        + (merge_proc.stderr.strip() or merge_proc.stdout.strip() or "unknown error"),
+                    )
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    verify_cmd,
+                    shell=True,
+                    cwd=str(scratch_info.path),
+                    capture_output=True,
+                    text=True,
+                    timeout=verify_timeout,
+                )
+                if proc.returncode != 0:
+                    await repo.task_mark_verification_failed(
+                        task["task_id"],
+                        owner,
+                        proc.returncode,
+                        None,
+                        proc.stdout,
+                        proc.stderr,
+                    )
+                    return errors.error(
+                        "conflict",
+                        "verification gate failed: "
+                        + (proc.stderr.strip() or proc.stdout.strip() or "non-zero exit code"),
+                    )
+            except subprocess.TimeoutExpired as exc:
+                await repo.task_mark_verification_failed(
+                    task["task_id"],
+                    owner,
+                    None,
+                    verify_timeout,
+                    exc.stdout.decode() if isinstance(exc.stdout, bytes) else exc.stdout,
+                    exc.stderr.decode() if isinstance(exc.stderr, bytes) else exc.stderr,
+                )
+                return errors.error(
+                    "timeout",
+                    f"verification gate timed out after {verify_timeout} seconds",
+                )
+            finally:
+                if verification_scratch is not None:
+                    await asyncio.to_thread(
+                        remove_scratch_worktree,
+                        record["repository_root"],
+                        verification_scratch,
+                    )
+
+        ready = await repo.edit_claim_set_state(
             task["task_id"],
             attempt,
             record["repository_id"],
@@ -2081,6 +2189,8 @@ class OctopusPlugin(CaoPlugin):
             arguments["recovery_policy"],
             arguments["resolved_inputs"],
             arguments["content_hash"],
+            arguments.get("verify_cmd"),
+            arguments.get("verify_timeout_seconds"),
         )
         if data.get("status") == "invalid_input":
             return errors.error("invalid_input", str(data["reason"]))

@@ -95,7 +95,7 @@ def test_packaged_migrations_are_available(monkeypatch):
     monkeypatch.delenv("OCTOPUS_MIGRATIONS_DIR", raising=False)
     migrations = _migrations_directory()
     assert migrations == Path(__file__).resolve().parents[1] / "src/cao_octopus/migrations"
-    assert len(list(migrations.glob("*.sql"))) == 12
+    assert len(list(migrations.glob("*.sql"))) == 13
 
 
 def test_aiomysql_escapes_binary_session_parameters():
@@ -315,7 +315,9 @@ def test_lifecycle_wrappers_route_to_guarded():
         ("octopus_plan_get", {"id": "p", "session_id": session_id}),
         ("octopus_plan_upsert", {"session_id": session_id, "plan_id": "p", "run_id": None, "expected_version": 0,
                                  "step_ids": ["s"], "recovery_policy": {},
-                                 "resolved_inputs": {}, "content_hash": "h"}),
+                                 "resolved_inputs": {}, "content_hash": "h",
+                                 "verify_cmd": "python3 check.py",
+                                 "verify_timeout_seconds": 120}),
         ("octopus_task_list", {"session_id": session_id, "limit": 5}),
         ("octopus_task_get", {"id": "t", "session_id": session_id}),
         ("octopus_task_create", {"session_id": session_id, "task_id": "t", "plan_id": "p", "content_hash": "h",

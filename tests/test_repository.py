@@ -202,13 +202,17 @@ def test_plan_upsert_creates_at_version_zero_with_sha256_hash(monkeypatch):
         "session_id": "a" * 32,
         "plan_id": "plan",
         "version": 1,
+        "verify_cmd": None,
+        "verify_timeout_seconds": 300,
     }
     insert_query, params = next(
         item for item in connection.queries if item[0].startswith("insert ignore into plans")
     )
     assert "insert ignore into plans" in insert_query
     assert params[:3] == (session, "plan", "run")
-    assert params[-1] == "b" * 64
+    assert params[6] == "b" * 64  # content_hash
+    assert params[7] is None  # verify_cmd
+    assert params[8] == 300  # verify_timeout_seconds
 
 
 @pytest.mark.parametrize(

@@ -366,3 +366,47 @@ def remove_clean_worktree(repository_root: str | Path, path: str | Path) -> None
         )
     repo = Repo(Path(repository_root).resolve())
     repo.git.worktree("remove", str(worktree.path))
+
+
+def create_scratch_worktree(
+    repository_root: str | Path,
+    path: str | Path,
+    branch: str,
+    base_commit: str,
+) -> WorktreeInfo:
+    """Create a temporary detached worktree from the combined target+candidate state.
+
+    The worktree is created detached at ``base_commit`` (the current HEAD of the
+    target branch) so verification runs against the exact tree that would result
+    from integration. ``branch`` is kept for API compatibility but the scratch
+    worktree does not check it out.
+    """
+    repo = Repo(Path(repository_root).resolve())
+    worktree_path = Path(path).expanduser().resolve()
+    if not base_commit or not repo.head.is_valid():
+        raise WorktreeError("repository needs a valid HEAD before a scratch worktree can be created")
+
+    worktree_path.parent.mkdir(parents=True, exist_ok=True)
+    if worktree_path.exists():
+        try:
+            return inspect_worktree(worktree_path)
+        except WorktreeError as exc:
+            raise WorktreeError(
+                f"scratch worktree path already exists but is not a valid task worktree: {worktree_path}"
+            ) from exc
+
+    # Create a detached worktree from the combined base state so the scratch
+    # worktree never collides with a branch already checked out elsewhere.
+    repo.git.worktree("add", "--detach", str(worktree_path), base_commit)
+    info = inspect_worktree(worktree_path)
+    return info
+
+
+def remove_scratch_worktree(repository_root: str | Path, path: str | Path) -> None:
+    """Remove a scratch worktree, ignoring errors so cleanup never masks results."""
+    worktree_path = Path(path).expanduser().resolve()
+    repo = Repo(Path(repository_root).resolve())
+    try:
+        repo.git.worktree("remove", "--force", str(worktree_path))
+    except GitCommandError:
+        pass

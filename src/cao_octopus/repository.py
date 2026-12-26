@@ -75,6 +75,8 @@ class Repository:
                 json.loads(row["resolved_inputs"]) if row["resolved_inputs"] else None
             ),
             "content_hash": row["content_hash"],
+            "verify_cmd": row["verify_cmd"],
+            "verify_timeout_seconds": row["verify_timeout_seconds"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -88,6 +90,8 @@ class Repository:
         recovery_policy: Any,
         resolved_inputs: Any,
         content_hash: str,
+        verify_cmd: Optional[str] = None,
+        verify_timeout_seconds: Optional[int] = None,
     ) -> dict[str, Any]:
         if not plan_id or len(plan_id) > 128:
             return {"status": "invalid_input", "reason": "plan_id must be 1-128 characters"}
@@ -101,6 +105,29 @@ class Repository:
                 "status": "invalid_input",
                 "reason": "content_hash must be a 64-character lowercase SHA-256 digest; generate it with octopus_hash",
             }
+        if verify_cmd is not None:
+            if not isinstance(verify_cmd, str) or not verify_cmd.strip():
+                return {
+                    "status": "invalid_input",
+                    "reason": "verify_cmd must be a non-empty string when provided",
+                }
+            if len(verify_cmd) > 4096:
+                return {
+                    "status": "invalid_input",
+                    "reason": "verify_cmd must be at most 4096 characters",
+                }
+        if verify_timeout_seconds is None:
+            verify_timeout_seconds = 300
+        if not isinstance(verify_timeout_seconds, int) or isinstance(verify_timeout_seconds, bool):
+            return {
+                "status": "invalid_input",
+                "reason": "verify_timeout_seconds must be an integer",
+            }
+        if not 1 <= verify_timeout_seconds <= 86400:
+            return {
+                "status": "invalid_input",
+                "reason": "verify_timeout_seconds must be between 1 and 86400",
+            }
 
         async with db.pool.acquire() as conn:
             async with conn.cursor() as cur:
@@ -112,8 +139,10 @@ class Repository:
                             INSERT IGNORE INTO plans
                                 (session_id, plan_id, run_id, version, step_ids,
                                  recovery_policy, resolved_inputs, content_hash,
+                                 verify_cmd, verify_timeout_seconds,
                                  created_at, updated_at)
-                            VALUES (%s, %s, %s, 1, %s, %s, %s, %s, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                            VALUES (%s, %s, %s, 1, %s, %s, %s, %s, %s, %s,
+                                    UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                             """,
                             (
                                 self.session_bytes,
@@ -123,6 +152,8 @@ class Repository:
                                 _json(recovery_policy),
                                 _json(resolved_inputs),
                                 content_hash,
+                                verify_cmd,
+                                verify_timeout_seconds,
                             ),
                         )
                         changed = cur.rowcount == 1
@@ -132,6 +163,7 @@ class Repository:
                             UPDATE plans
                             SET run_id = %s, step_ids = %s, recovery_policy = %s,
                                 resolved_inputs = %s, content_hash = %s,
+                                verify_cmd = %s, verify_timeout_seconds = %s,
                                 version = version + 1, updated_at = UTC_TIMESTAMP(6)
                             WHERE session_id = %s AND plan_id = %s AND version = %s
                             """,
@@ -141,6 +173,8 @@ class Repository:
                                 _json(recovery_policy),
                                 _json(resolved_inputs),
                                 content_hash,
+                                verify_cmd,
+                                verify_timeout_seconds,
                                 self.session_bytes,
                                 plan_id,
                                 expected_version,
@@ -161,6 +195,8 @@ class Repository:
                         "session_id": self.session,
                         "plan_id": plan_id,
                         "version": expected_version + 1,
+                        "verify_cmd": verify_cmd,
+                        "verify_timeout_seconds": verify_timeout_seconds,
                     }
                     await cur.execute("COMMIT")
                     return result
@@ -2049,6 +2085,68 @@ class Repository:
                         "status": new_status,
                         "content_hash": content_hash,
                     }
+                except Exception:
+                    await cur.execute("ROLLBACK")
+                    raise
+
+    async def task_mark_verification_failed(
+        self,
+        task_id: str,
+        owner: str,
+        exit_code: Optional[int],
+        duration_seconds: Optional[float],
+        stdout: Optional[str],
+        stderr: Optional[str],
+    ) -> bool:
+        """Mark a task as verification_failed and persist audit details."""
+        details: dict[str, Any] = {
+            "exit_code": exit_code,
+            "duration_seconds": duration_seconds,
+        }
+        if stdout is not None:
+            details["stdout"] = stdout[:4096]
+        if stderr is not None:
+            details["stderr"] = stderr[:4096]
+
+        async with db.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("START TRANSACTION")
+                try:
+                    await cur.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'verification_failed',
+                            last_error = %s,
+                            updated_at = UTC_TIMESTAMP(6)
+                        WHERE session_id = %s AND task_id = %s
+                          AND owner = %s AND status = 'succeeded'
+                        """,
+                        (
+                            f"verification gate failed (exit_code={exit_code})",
+                            self.session_bytes,
+                            task_id,
+                            owner,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        await cur.execute("ROLLBACK")
+                        return False
+
+                    await cur.execute(
+                        """
+                        INSERT INTO audit_events
+                            (session_id, actor, action, target, details_json, created_at)
+                        VALUES (%s, %s, 'verification_failed', %s, %s, UTC_TIMESTAMP(6))
+                        """,
+                        (
+                            self.session_bytes,
+                            owner,
+                            task_id,
+                            _json(details),
+                        ),
+                    )
+                    await cur.execute("COMMIT")
+                    return True
                 except Exception:
                     await cur.execute("ROLLBACK")
                     raise

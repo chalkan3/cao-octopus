@@ -72,7 +72,7 @@ flowchart LR
 | CAO handoff | Resolve the current CAO terminal and working directory; pass the exact `session_id` capability to authorized workers; support CAO's native `assign`, `handoff`, and `send_message` flow. |
 | Git repositories | Initialize a repository when needed; create an explicit baseline commit; create or recover a branch/worktree for each task attempt; inspect, commit explicit paths, and clean up only eligible worktrees. |
 | Parallel edits | Register `edit_intents` claims against the task's base commit and file hash; report same-file/scope overlaps; optionally serialize exclusive edits with file leases and fencing tokens. Claims are advisory coordination, not locks. |
-| Integration | Preview real Git merge conflicts without changing the target; maintain a repository-wide FIFO queue; serialize integration; reject dirty checkouts, active file leases, and conflicting merges. |
+| Integration | Preview real Git merge conflicts without changing the target; maintain a repository-wide FIFO queue; serialize integration; reject dirty checkouts, active file leases, and conflicting merges. Optional pre-merge verification gate (`verify_cmd` / `verify_timeout_seconds` per plan) to catch semantic conflicts in clean merges. |
 | Dolt state | Apply packaged schema migrations automatically; persist plans, tasks, worktrees, claims, leases, integration locks, and audit events; create explicit Dolt checkpoints when requested. |
 | Analytics | Explicitly ingest a plan as an idempotent snapshot; read outcomes and supported tables at a revision or compare revisions. Ingestion does not invent scores. |
 | Installation | Install from GitHub into the CAO `uv` tool environment; validate and update local profiles through the CAO API; preserve the original profile and create a private backup before changing it. |
@@ -107,7 +107,7 @@ flowchart LR
 | `src/cao_octopus/worktrees.py` | GitPython-backed repository initialization, path validation, worktree creation/inspection/cleanup, file and patch hashes, merge-conflict checks, and branch integration. |
 | `src/cao_octopus/models.py` | Pydantic domain models for plans, tasks, leases, outcomes, and hash results. |
 | `src/cao_octopus/errors.py` | Standardized success and error response envelopes for MCP operations. |
-| `src/cao_octopus/migrations/` | Versioned SQL migrations `001` through `012`, bundled with the Python package and applied on connection. |
+| `src/cao_octopus/migrations/` | Versioned SQL migrations `001` through `013`, bundled with the Python package and applied on connection. |
 | `install.sh` | Installs the plugin into the CAO `uv` tool environment and invokes profile configuration. |
 | `scripts/configure_profiles.py` | Preserves and validates full CAO profile documents, enables `cao-mcp-server` when missing, and adds managed Octopus instructions. |
 | `tests/` | Covers MCP registration and workflows, repository/database behavior, real Git worktree and merge behavior, and installer/profile configuration. |
@@ -195,7 +195,7 @@ CAO MCP client/session so it loads the registered tools.
 ## Configuration
 
 The plugin creates its database tables and applies the packaged migrations
-(001–012) on its first database connection. Migration 006 scopes plans, tasks,
+(001–013) on its first database connection. Migration 006 scopes plans, tasks,
 and task leases by session; migration 011 adds repository-wide file leases,
 edit claims, integration locks, and append-only edit events.
 Migration 012 repairs the worktree schema for databases created by older
@@ -217,6 +217,7 @@ separate clones do not share file leases or an integration queue.
 | `010_worktrees` | Registered task worktrees and repository identity. |
 | `011_edit_coordination` | File claims, exclusive leases, integration state, and append-only edit events. |
 | `012_worktree_state` | Legacy worktree-state compatibility; startup repair also fills missing path-hash schema. |
+| `013_verification_gate` | Adds `verify_cmd` and `verify_timeout_seconds` to plans; adds `verification_failed` task status. |
 
 ### Runtime environment variables
 
@@ -230,6 +231,33 @@ separate clones do not share file leases or an integration queue.
 | `OCTOPUS_WORKTREE_ROOT` | System temporary directory | Optional parent directory for isolated task worktrees. |
 | `CAO_API_HOST` | `127.0.0.1` | CAO API host used to resolve the active terminal session and working directory. |
 | `CAO_API_PORT` | `9889` | CAO API port used by the plugin. |
+
+### Verification gate
+
+Plans can opt into an optional pre-merge verification gate. When `verify_cmd` is set on a plan, the FIFO integration path
+runs the command inside a temporary scratch Git worktree built from the combined target+candidate state *before* the real
+merge is applied. This catches semantic conflicts that a clean Git merge would miss (for example, two branches touching
+different files but breaking a runtime contract such as cents vs. euros).
+
+Configuration is done through `octopus_plan_upsert`:
+
+- `verify_cmd` (optional shell command): command executed in the scratch worktree. Exit code 0 allows the merge to proceed;
+  any non-zero exit code parks the task as `verification_failed` and aborts the merge. When omitted or empty, the gate is
+  skipped and integration behaves exactly as before.
+- `verify_timeout_seconds` (optional, default `300`, range 1–86400): maximum time the command may run. A timeout parks the
+  task as `verification_failed` just like a non-zero exit code.
+
+Behavior:
+
+1. After `git merge-tree` reports no conflicts, a detached scratch worktree is created from the combined state.
+2. `verify_cmd` runs inside that worktree with the configured timeout.
+3. The scratch worktree is always removed in a `finally` block, whether the gate passes, fails, or times out.
+4. On exit code 0, the real merge proceeds and the task is marked `merged` as usual.
+5. On non-zero exit code or timeout, the target branch is *not* advanced. The task is marked `verification_failed`, and the
+   exit code, duration, and truncated stdout/stderr are persisted in `audit_events` so the worker or operator can inspect
+   why the combined state failed.
+
+The gate is exposed through the existing `octopus_plan_upsert` and `octopus_plan_get` tools; no new MCP tools are added.
 
 ### Installer environment variables
 
