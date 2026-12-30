@@ -215,6 +215,66 @@ def test_plan_upsert_creates_at_version_zero_with_sha256_hash(monkeypatch):
     assert params[8] == 300  # verify_timeout_seconds
 
 
+def test_plan_get_selects_verification_settings_for_integration(monkeypatch):
+    session_id = "a" * 32
+    connection = FakeConnection(plans={
+        (bytes.fromhex(session_id), "plan"): {
+            "plan_id": "plan",
+            "run_id": None,
+            "version": 1,
+            "step_ids": "[]",
+            "recovery_policy": "{}",
+            "resolved_inputs": "{}",
+            "content_hash": "b" * 64,
+            "verify_cmd": None,
+            "verify_timeout_seconds": 300,
+            "created_at": None,
+            "updated_at": None,
+        }
+    }.items())
+    _install_fake_database(monkeypatch, connection)
+
+    plan = asyncio.run(Repository(session_id).plan_get("plan"))
+
+    assert plan["verify_cmd"] is None
+    assert plan["verify_timeout_seconds"] == 300
+    query = connection.queries[0][0].split(" from plans")[0]
+    assert "verify_cmd" in query
+    assert "verify_timeout_seconds" in query
+
+
+def test_task_renew_reads_dict_rows_and_replays_same_renewal(monkeypatch):
+    class RenewCursor(FakeCursor):
+        async def execute(self, query, params=None):
+            normalized = " ".join(query.lower().split())
+            self.connection.queries.append((normalized, params))
+            self._row = None
+            self.rowcount = 0
+            if "select result_json from mutation_intents" in normalized:
+                self._row = self.connection.intent_row
+            elif "select attempts from tasks" in normalized:
+                self._row = {"attempts": 2}
+            elif normalized.startswith("update tasks set lease_until"):
+                self.rowcount = 1
+            elif normalized.startswith("insert into mutation_intents"):
+                self.connection.intent_row = {"result_json": params[1]}
+
+    class RenewConnection(FakeConnection):
+        intent_row = None
+
+        def cursor(self, *_):
+            return RenewCursor(self)
+
+    connection = RenewConnection()
+    _install_fake_database(monkeypatch, connection)
+    repository = Repository("a" * 32)
+    args = ("tests", "developer-tests", "b" * 64, "tests-renew-1")
+
+    assert asyncio.run(repository.task_renew(*args)) is True
+    assert asyncio.run(repository.task_renew(*args)) is True
+    assert connection.intent_row is not None
+
+
 @pytest.mark.parametrize(
     ("expected_version", "content_hash", "reason"),
     [

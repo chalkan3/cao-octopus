@@ -77,6 +77,11 @@ flowchart LR
 | Analytics | Explicitly ingest a plan as an idempotent snapshot; read outcomes and supported tables at a revision or compare revisions. Ingestion does not invent scores. |
 | Installation | Install from GitHub into the CAO `uv` tool environment; validate and update local profiles through the CAO API; preserve the original profile and create a private backup before changing it. |
 
+Integration accepts worktrees containing only ignored files or generated Python
+test caches (`__pycache__/*.pyc` and `.pytest_cache/`). It still rejects tracked
+changes and other untracked files, reporting the paths that block integration.
+Cleanup remains conservative and preserves worktrees containing any files.
+
 ## Architecture
 
 ```mermaid
@@ -247,6 +252,12 @@ Configuration is done through `octopus_plan_upsert`:
 - `verify_timeout_seconds` (optional, default `300`, range 1–86400): maximum time the command may run. A timeout parks the
   task as `verification_failed` just like a non-zero exit code.
 
+For example, one agent changes a pricing API to return cents, so a €49 order now returns `4900`. Another agent adds a
+receipt in a different file and still treats that value as euros, producing a €4,900 receipt. Git sees no file conflict.
+Set `verify_cmd` to `python -m unittest discover -p test_purchase.py`, with a purchase test that expects a €49 receipt.
+When the API change is already in the target branch, the FIFO integration path tests it together with the receipt change
+in the scratch worktree. The test fails, so the receipt branch is not merged.
+
 Behavior:
 
 1. After `git merge-tree` reports no conflicts, a detached scratch worktree is created from the combined state.
@@ -328,18 +339,19 @@ supervisors:
 ```text
 ## Octopus session handoff - supervisor
 
-- Before creating or selecting a plan/task, call `octopus_status` and retain
-  the exact `session_id` it returns.
+- Before creating or selecting a plan/task, call `octopus_workspace_start` and
+  retain its `session_id` and `repository_root`. By default it creates an empty
+  initial commit if needed. Supply `paths` only for scaffold files that should
+  enter that commit.
 - Pass that same `session_id` to every Octopus plan/task tool call.
-- Create the initial Git commit with `octopus_repository_prepare`, listing only
-  the explicit scaffold files. Do not run shell Git; Octopus owns all Git
+- Use `octopus_repository_prepare` for a separate initial commit operation when
+  needed. Do not run shell Git; Octopus owns all Git
   initialization, commits, worktree creation, and integration.
 - Pass JSON arrays and objects directly; do not JSON-encode them into strings.
   For a new plan, use `expected_version: 0`; for an update, use the exact
   current version returned by `octopus_plan_get`.
-- Generate each `content_hash` with `octopus_hash` from the JSON content it
-  represents. Do not use placeholders such as `"{}"` or retry with
-  `expected_version: -1`.
+- Omit `content_hash` in plan upsert and task create calls; Octopus computes it
+  from the submitted JSON. Do not retry with `expected_version: -1`.
 - Create tasks only after `octopus_plan_upsert` succeeds. If a task call says
   the plan is missing, stop and resolve the plan error before assigning workers.
 - Workers provision isolated checkouts through `octopus_task_start`; if an
@@ -363,6 +375,8 @@ supervisors:
 - After the plan's tasks reach their final states, call
   `octopus_analytics_ingest` with that plan's `session_id` and `plan_id`.
   Ingestion is safe to retry and does not invent scores.
+- Use `octopus_workflow_summary` to inspect task counts, recent tasks and
+  worktrees, verification failures, and the repository integration queue.
 - Integrate completed code tasks with `octopus_worktree_integrate`, which
   rechecks actual Git conflicts and FIFO order itself. Call
   `octopus_worktree_conflict_check` only when you need a separate preflight
@@ -462,7 +476,9 @@ changes do not require that restart.
 | Area | Tool | What it does |
 | --- | --- | --- |
 | Session and repository | `octopus_status` | Checks Octopus/Dolt health and returns the active root session's `session_id`. |
-| Session and repository | `octopus_repository_prepare` | Initializes Git when needed and creates only the explicitly requested initial commit using GitPython. |
+| Session and repository | `octopus_workspace_start` | Returns the CAO terminal directory and session capability; by default prepares an empty initial commit if needed. |
+| Session and repository | `octopus_repository_prepare` | Initializes Git when needed and creates an initial commit containing only the listed files. An empty list creates an empty commit. |
+| Session and repository | `octopus_workflow_summary` | Summarizes task counts, bounded task and worktree lists, verification failures, conflicts, and the repository integration queue. |
 | Plans | `octopus_hash` | Generates a SHA-256 digest for plan/task `content_hash` values. |
 | Plans | `octopus_plan_get`, `octopus_plan_upsert` | Reads or compare-and-swap updates a session-scoped plan. |
 | Tasks | `octopus_task_create` | Creates a task with a JSON payload (maximum 64 KiB). |
@@ -560,10 +576,11 @@ from other workers.
 
 ### Creating plans and tasks
 
-`content_hash` must be a 64-character lowercase SHA-256 digest. Use
-`octopus_hash(input=<JSON value>)` and pass its `data.content_hash` into the
-plan/task call. For a plan, hash its structured contents; for a task, hash the
-same JSON `payload` that will be stored. Pass `step_ids` as an array and
+Omit `content_hash` in `octopus_plan_upsert` and `octopus_task_create` to let
+the plugin calculate a canonical SHA-256 digest. Plan digests cover the plan ID,
+run ID, steps, recovery policy, resolved inputs, and verification settings;
+task digests cover the JSON payload. Explicit hashes remain accepted for
+existing callers, and `octopus_hash` remains available. Pass `step_ids` as an array and
 `recovery_policy` / `resolved_inputs` as JSON objects, not serialized JSON
 strings.
 

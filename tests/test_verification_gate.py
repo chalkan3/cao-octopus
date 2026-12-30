@@ -1,6 +1,8 @@
 """Tests for the optional pre-merge verification gate in the FIFO integration path."""
 
 import asyncio
+import shlex
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +14,9 @@ from cao_octopus.plugin import OctopusPlugin
 from cao_octopus.worktrees import (
     WorktreeInfo,
     check_merge_conflicts,
+    commit_worktree_paths,
     create_initial_commit,
+    create_task_worktree,
     ensure_repository,
     inspect_worktree,
 )
@@ -149,7 +153,7 @@ def _create_branch(repo_path, branch_name, file_content):
     return task_commit, default_branch
 
 
-async def _run_integrate(plugin, fake, repo_path, worktree_path, target_branch, source_branch, head_commit, monkeypatch=None):
+async def _run_integrate(plugin, fake, repo_path, worktree_path, target_branch, source_branch, head_commit, monkeypatch=None, status=""):
     fake.worktree["repository_root"] = str(repo_path)
     fake.worktree["worktree_path"] = str(worktree_path)
     fake.worktree["branch_name"] = source_branch
@@ -169,8 +173,8 @@ async def _run_integrate(plugin, fake, repo_path, worktree_path, target_branch, 
                 path=Path(path),
                 branch=source_branch,
                 head_commit=head_commit,
-                clean=True,
-                status="",
+                clean=not status,
+                status=status,
             ),
         )
         monkeypatch.setattr(
@@ -227,6 +231,43 @@ def test_gate_skipped_when_verify_cmd_not_configured(tmp_path, monkeypatch):
     assert calls == [(default_branch, "task-branch")]
     # No verification failed mark, no scratch worktree left behind.
     assert fake.mark_failed_calls == []
+
+
+def test_integration_accepts_python_test_cache_without_removing_it(tmp_path, monkeypatch):
+    repo_path = _make_repo(tmp_path)
+    worktree_path = tmp_path / "worktree"
+    head_commit, target_branch = _create_branch(
+        repo_path, "task-branch", "amount = 200\n"
+    )
+    fake = FakeRepository(default_branch=target_branch)
+
+    def fake_integrate(*_args):
+        return {"merged": True, "conflicted": False, "conflict_paths": [],
+                "head_commit": head_commit}
+
+    monkeypatch.setattr("cao_octopus.plugin.integrate_worktree_branch", fake_integrate)
+    result = asyncio.run(_run_integrate(
+        OctopusPlugin(), fake, repo_path, worktree_path, target_branch,
+        "task-branch", head_commit, monkeypatch,
+        status="?? __pycache__/test_webserver.cpython-314.pyc",
+    ))
+
+    assert result["ok"] is True
+
+
+def test_integration_still_rejects_uncommitted_source_change(tmp_path, monkeypatch):
+    repo_path = _make_repo(tmp_path)
+    head_commit, target_branch = _create_branch(
+        repo_path, "task-branch", "amount = 200\n"
+    )
+    result = asyncio.run(_run_integrate(
+        OctopusPlugin(), FakeRepository(default_branch=target_branch),
+        repo_path, tmp_path / "worktree", target_branch, "task-branch",
+        head_commit, monkeypatch, status=" M app.py",
+    ))
+
+    assert result["ok"] is False
+    assert " M app.py" in result["error"]["message"]
 
 
 def test_gate_passes_and_merge_proceeds(tmp_path, monkeypatch):
@@ -361,3 +402,88 @@ def test_gate_timeout_parks_task_and_cleans_scratch(tmp_path, monkeypatch):
     assert fake.mark_failed_calls[0]["duration_seconds"] == 1
     scratch_root = tmp_path / "cao-octopus-scratch"
     assert not scratch_root.exists() or not list(scratch_root.rglob("*"))
+
+
+def test_fifo_verifies_purchase_with_api_and_receipt_changes_before_merge(tmp_path):
+    """A clean merge must not publish a receipt that treats cents as euros."""
+    repo_path = tmp_path / "shop"
+    repo_path.mkdir()
+    (repo_path / "price_api.py").write_text(
+        "def order_total():\n    return 49\n", encoding="utf-8"
+    )
+    create_initial_commit(
+        repo_path, ["price_api.py"], "shop baseline", "Octopus", "octopus@localhost"
+    )
+    git_repo = Repo(repo_path)
+    target_branch = git_repo.active_branch.name
+    base_commit = git_repo.head.commit.hexsha
+
+    api_worktree = create_task_worktree(
+        repo_path, tmp_path / "api-worktree", "api-cents", base_commit
+    )
+    receipt_worktree = create_task_worktree(
+        repo_path, tmp_path / "receipt-worktree", "receipt", base_commit
+    )
+    (api_worktree.path / "price_api.py").write_text(
+        "def order_total():\n    return 4900  # cents\n", encoding="utf-8"
+    )
+    api_commit = commit_worktree_paths(
+        api_worktree.path, ["price_api.py"], "return cents", "worker", "worker@localhost"
+    )
+    (receipt_worktree.path / "receipt.py").write_text(
+        "from price_api import order_total\n\n"
+        "def purchase_receipt():\n"
+        "    return f'€{order_total():,.2f}'\n",
+        encoding="utf-8",
+    )
+    (receipt_worktree.path / "test_purchase.py").write_text(
+        "import unittest\n"
+        "from receipt import purchase_receipt\n\n"
+        "class PurchaseTest(unittest.TestCase):\n"
+        "    def test_49_euro_order(self):\n"
+        "        self.assertEqual(purchase_receipt(), '€49.00')\n",
+        encoding="utf-8",
+    )
+    receipt_commit = commit_worktree_paths(
+        receipt_worktree.path,
+        ["receipt.py", "test_purchase.py"],
+        "create purchase receipt", "worker", "worker@localhost",
+    )
+
+    # Either branch alone merges cleanly: the failure exists only in their
+    # combined behavior after the earlier API change reaches the target.
+    assert check_merge_conflicts(repo_path, target_branch, "receipt")["conflicted"] is False
+    assert check_merge_conflicts(repo_path, "api-cents", "receipt")["conflicted"] is False
+    fake = FakeRepository(default_branch=target_branch)
+    fake.worktree.update(
+        repository_root=str(repo_path),
+        worktree_path=str(api_worktree.path),
+        branch="api-cents",
+        head_commit=api_commit.head_commit,
+    )
+    plugin = OctopusPlugin()
+    arguments = {"task_id": "task-1", "owner": "worker", "target_branch": target_branch}
+    first_result = asyncio.run(plugin._worktree_integrate(fake, arguments))
+    assert first_result["ok"] is True
+    target_before_receipt = git_repo.head.commit.hexsha
+    assert target_before_receipt != base_commit
+
+    fake.worktree.update(
+        worktree_path=str(receipt_worktree.path),
+        branch="receipt",
+        head_commit=receipt_commit.head_commit,
+    )
+    fake.claims[0]["file_path"] = "receipt.py"
+    fake.plan = {
+        "verify_cmd": f"{shlex.quote(sys.executable)} -m unittest discover -p test_purchase.py",
+        "verify_timeout_seconds": 30,
+    }
+
+    result = asyncio.run(plugin._worktree_integrate(fake, arguments))
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "conflict"
+    assert git_repo.head.commit.hexsha == target_before_receipt
+    assert "receipt.py" not in git_repo.head.commit.tree
+    assert len(fake.mark_failed_calls) == 1
+    assert "€4,900.00" in fake.mark_failed_calls[0]["stderr"]

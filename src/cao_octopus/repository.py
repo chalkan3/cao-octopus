@@ -53,7 +53,8 @@ class Repository:
                 await cur.execute(
                     """
                     SELECT plan_id, run_id, version, step_ids, recovery_policy,
-                           resolved_inputs, content_hash, created_at, updated_at
+                           resolved_inputs, content_hash, verify_cmd,
+                           verify_timeout_seconds, created_at, updated_at
                     FROM plans
                     WHERE session_id = %s AND plan_id = %s
                     """,
@@ -236,6 +237,87 @@ class Repository:
             }
             for r in rows
         ]
+
+    async def workflow_tasks(
+        self, plan_id: Optional[str], limit: int
+    ) -> dict[str, Any]:
+        """Return complete task counts and a bounded, recent task sample."""
+        scope = "session_id = %s" + (" AND plan_id = %s" if plan_id else "")
+        params = (self.session_bytes, plan_id) if plan_id else (self.session_bytes,)
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    f"SELECT status, COUNT(*) AS count FROM tasks WHERE {scope} GROUP BY status",
+                    params,
+                )
+                counts = {row["status"]: row["count"] for row in await cur.fetchall()}
+                await cur.execute(
+                    f"""SELECT task_id, plan_id, status, owner, attempts, last_error,
+                               updated_at FROM tasks WHERE {scope}
+                        ORDER BY updated_at DESC, task_id ASC LIMIT %s""",
+                    (*params, limit + 1),
+                )
+                rows = list(await cur.fetchall())
+        return {"counts": counts, "tasks": rows[:limit], "has_more": len(rows) > limit}
+
+    async def workflow_worktrees(
+        self, plan_id: Optional[str], repository_id: str, limit: int
+    ) -> dict[str, Any]:
+        scope = "w.session_id = %s AND w.repository_id = %s"
+        params: tuple[Any, ...] = (self.session_bytes, repository_id)
+        if plan_id:
+            scope += " AND t.plan_id = %s"
+            params += (plan_id,)
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    f"""SELECT w.task_id, w.attempt, w.repository_id, w.repository_root,
+                               w.worktree_path, w.path_hash, w.branch_name,
+                               w.base_commit, w.head_commit, w.owner, w.state,
+                               w.last_error, w.created_at, w.updated_at
+                        FROM worktrees w JOIN tasks t
+                          ON t.session_id = w.session_id AND t.task_id = w.task_id
+                        WHERE {scope}
+                        ORDER BY w.updated_at DESC, w.task_id ASC, w.attempt DESC
+                        LIMIT %s""",
+                    (*params, limit + 1),
+                )
+                rows = list(await cur.fetchall())
+        return {
+            "worktrees": [self._worktree_dict(row) for row in rows[:limit]],
+            "has_more": len(rows) > limit,
+        }
+
+    async def workflow_verification_failures(
+        self, plan_id: Optional[str], limit: int
+    ) -> dict[str, Any]:
+        scope = "a.session_id = %s AND a.action = 'verification_failed'"
+        params: tuple[Any, ...] = (self.session_bytes,)
+        if plan_id:
+            scope += " AND t.plan_id = %s"
+            params += (plan_id,)
+        async with db.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    f"""SELECT a.target AS task_id, a.details_json, a.created_at
+                        FROM audit_events a JOIN tasks t
+                          ON t.session_id = a.session_id AND t.task_id = a.target
+                        WHERE {scope}
+                        ORDER BY a.created_at DESC LIMIT %s""",
+                    (*params, limit + 1),
+                )
+                rows = list(await cur.fetchall())
+        return {
+            "events": [
+                {
+                    "task_id": row["task_id"],
+                    "details": json.loads(row["details_json"]) if row["details_json"] else {},
+                    "created_at": row["created_at"],
+                }
+                for row in rows[:limit]
+            ],
+            "has_more": len(rows) > limit,
+        }
 
     async def task_get(self, task_id: str) -> Optional[dict[str, Any]]:
         async with db.pool.acquire() as conn:
@@ -1975,7 +2057,7 @@ class Repository:
                     )
                     row = await cur.fetchone()
                     if row is not None:
-                        stored = json.loads(row[0])
+                        stored = json.loads(row["result_json"])
                         context = _json([self.session, task_id, owner, content_hash])
                         if stored.get("context") != context:
                             await cur.execute("ROLLBACK")
@@ -1993,7 +2075,7 @@ class Repository:
                     )
                     gen_row = await cur.fetchone()
                     if gen_row:
-                        generation = gen_row[0]
+                        generation = gen_row["attempts"]
 
                     await cur.execute(
                         """

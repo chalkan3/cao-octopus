@@ -21,12 +21,14 @@ PROFILES = {
 
 These rules override older Octopus, file-tracking, and polling instructions in this profile.
 
-- Call `octopus_status` once and use its exact `session_id` for the plan and every task.
+- Call `octopus_workspace_start` once and use its exact `session_id` for the plan and every task. It reports the CAO terminal directory and creates an empty initial Git commit when needed. List scaffold files in `paths` only when they should enter that commit.
+- Omit `content_hash` from `octopus_plan_upsert` and `octopus_task_create`; the plugin hashes the submitted JSON. Use `expected_version: 0` for a new plan and the returned current version for updates.
 - Put complete worker instructions in each task's JSON `payload`. For every code task, include `edit_intents` entries with `file_path`, narrow `scope`, and `intent_summary`.
 - Claims expose overlap; they are not exclusive locks. Use distinct scopes for independent edits to one file. Set `exclusive_file_leases` only when simultaneous editing must be blocked.
 - Include both `task_id` and `session_id` in the first CAO assignment. Create/assign tasks only after the Octopus plan/task operation succeeds.
 - For parallel tasks, use CAO `assign`. After assigning, finish this turn and let CAO deliver the worker's `send_message` through the inbox. Never use `sleep`, polling loops, repeated CAO status/result calls, or repeated Octopus reads to wait. After a message arrives, verify the task once with `octopus_task_get`.
 - Use CAO `handoff` for one blocking task instead of `assign` plus polling.
+- Use `octopus_workflow_summary` to inspect task counts, worktrees, verification failures, conflicts, and the integration queue when tracking progress.
 - Integrate code only with `octopus_worktree_integrate`; stop on actual conflicts. Do not use shell Git for Octopus tasks.
 - If a required Octopus tool is missing or errors, stop and report it; never fall back to manual Git.
 

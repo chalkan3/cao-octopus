@@ -36,6 +36,8 @@ class FakeMCP:
 
 EXPECTED_TOOLS = {
     "octopus_status",
+    "octopus_workspace_start",
+    "octopus_workflow_summary",
     "octopus_analytics_log",
     "octopus_analytics_outcomes",
     "octopus_analytics_ingest",
@@ -382,6 +384,114 @@ def test_task_create_reports_missing_plan_as_not_found():
 
     assert result["error"]["code"] == "not_found"
     assert result["error"]["message"] == "plan not found in the current plan session"
+
+
+def test_workspace_start_prepares_terminal_directory_and_reports_next_action(tmp_path):
+    plugin = OctopusPlugin()
+
+    async def working_directory(_repo):
+        return str(tmp_path), None
+
+    plugin._terminal_working_directory = working_directory
+    session = SimpleNamespace(session="a" * 32)
+    preview = asyncio.run(plugin._workspace_start(session, {
+        "prepare": False, "paths": [], "message": "baseline",
+    }))
+    assert preview["data"]["next_action"] == "prepare_repository"
+    assert not (tmp_path / ".git").exists()
+    first = asyncio.run(plugin._workspace_start(session, {
+        "prepare": True, "paths": [], "message": "baseline",
+    }))
+    second = asyncio.run(plugin._workspace_start(session, {
+        "prepare": True, "paths": [], "message": "baseline",
+    }))
+
+    assert first["ok"] is True
+    assert first["data"]["session_id"] == session.session
+    assert first["data"]["repository_root"] == str(tmp_path)
+    assert first["data"]["next_action"] == "create_plan"
+    assert first["data"]["prepared"]["created"] is True
+    assert second["data"]["prepared"]["created"] is False
+
+
+def test_plan_and_task_hashes_are_computed_when_omitted():
+    from cao_octopus.plugin import _content_digest
+
+    class CaptureRepository:
+        def __init__(self):
+            self.plan_args = None
+            self.task_args = None
+
+        async def plan_upsert(self, *args):
+            self.plan_args = args
+            return {"status": "created", "content_hash": args[6]}
+
+        async def task_create(self, *args):
+            self.task_args = args
+            return {"status": "created", "content_hash": args[2]}
+
+    repo = CaptureRepository()
+    plugin = OctopusPlugin()
+    plan = {
+        "plan_id": "plan", "run_id": None, "expected_version": 0,
+        "step_ids": ["step"], "recovery_policy": {}, "resolved_inputs": {"x": 1},
+    }
+    task = {"task_id": "task", "plan_id": "plan", "payload": {"instructions": "work"}}
+
+    plan_result = asyncio.run(plugin._plan_upsert(repo, plan))
+    task_result = asyncio.run(plugin._task_create(repo, task))
+
+    assert plan_result["ok"] and task_result["ok"]
+    assert repo.plan_args[6] == _content_digest({
+        "plan_id": "plan", "run_id": None, "step_ids": ["step"],
+        "recovery_policy": {}, "resolved_inputs": {"x": 1},
+        "verify_cmd": None, "verify_timeout_seconds": None,
+    })
+    assert repo.task_args[2] == _content_digest(task["payload"])
+
+
+def test_workflow_summary_reports_queue_and_verification_failure(tmp_path):
+    from cao_octopus.worktrees import ensure_repository
+
+    ensure_repository(tmp_path)
+    plugin = OctopusPlugin()
+
+    async def working_directory(_repo):
+        return str(tmp_path), None
+
+    plugin._terminal_working_directory = working_directory
+
+    class SummaryRepository:
+        session = "a" * 32
+
+        async def workflow_tasks(self, plan_id, limit):
+            assert (plan_id, limit) == ("plan", 10)
+            return {"counts": {"verification_failed": 1}, "tasks": [
+                {"task_id": "task", "status": "verification_failed", "last_error": "test failed"}
+            ], "has_more": False}
+
+        async def workflow_worktrees(self, plan_id, repository_id, limit):
+            return {"worktrees": [{"task_id": "task", "state": "ready"}], "has_more": False}
+
+        async def edit_integration_queue(self, repository_id, limit):
+            return [{"task_id": "task", "state": "conflicted"}]
+
+        async def workflow_verification_failures(self, plan_id, limit):
+            return {"events": [{"task_id": "task", "details": {"stderr": "test failed"}}],
+                    "has_more": False}
+
+        async def plan_get(self, plan_id):
+            return {"plan_id": plan_id}
+
+    result = asyncio.run(plugin._workflow_summary(
+        SummaryRepository(), {"plan_id": "plan", "limit": 10}
+    ))
+
+    assert result["ok"] is True
+    assert result["data"]["repository_root"] == str(tmp_path)
+    assert result["data"]["task_counts"] == {"verification_failed": 1}
+    assert result["data"]["verification_failures"][0]["details"]["stderr"] == "test failed"
+    assert result["data"]["conflicts"][0]["state"] == "conflicted"
 
 
 def test_task_start_claims_once_and_recovers_the_same_worktree(monkeypatch, tmp_path):

@@ -39,7 +39,9 @@ from .worktrees import (
     create_task_worktree,
     create_scratch_worktree,
     ensure_repository,
+    inspect_repository,
     inspect_worktree,
+    integration_blockers,
     check_merge_conflicts,
     file_blob_hash,
     integrate_worktree_branch,
@@ -52,9 +54,17 @@ from .worktrees import (
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def _content_digest(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+
 # Session-scoped tools use either the current terminal or an explicit capability.
 SESSION_SCOPED_TOOLS = {
     "octopus_status",
+    "octopus_workspace_start",
+    "octopus_workflow_summary",
     "octopus_task_create",
     "octopus_task_start",
     "octopus_repository_prepare",
@@ -90,6 +100,7 @@ SESSION_SCOPED_TOOLS = {
 }
 
 EXPLICIT_SESSION_TOOLS = {
+    "octopus_workflow_summary",
     "octopus_plan_get",
     "octopus_plan_upsert",
     "octopus_task_list",
@@ -136,10 +147,34 @@ class OctopusPlugin(CaoPlugin):
             return await self._guarded("octopus_status", self._status, {})
 
         @mcp.tool()
+        async def octopus_workspace_start(
+            prepare: bool = True,
+            paths: list[str] | None = None,
+            message: str = "Initialize repository",
+        ) -> dict[str, object]:
+            """Inspect the CAO terminal directory and optionally create its initial Git commit."""
+            return await self._guarded(
+                "octopus_workspace_start",
+                self._workspace_start,
+                {"prepare": prepare, "paths": paths, "message": message},
+            )
+
+        @mcp.tool()
+        async def octopus_workflow_summary(
+            session_id: str, plan_id: str | None = None, limit: int = 100
+        ) -> dict[str, object]:
+            """Summarize tasks, worktrees, integration queue, and verification failures."""
+            return await self._guarded(
+                "octopus_workflow_summary",
+                self._workflow_summary,
+                {"session_id": session_id, "plan_id": plan_id, "limit": limit},
+            )
+
+        @mcp.tool()
         async def octopus_repository_prepare(
             session_id: str, paths: list[str], message: str
         ) -> dict[str, object]:
-            """Create the initial Git commit from only explicitly listed files using GitPython."""
+            """Create the initial Git commit from listed files; an empty list creates an empty commit."""
             return await self._guarded(
                 "octopus_repository_prepare",
                 self._repository_prepare,
@@ -490,11 +525,11 @@ class OctopusPlugin(CaoPlugin):
             step_ids: list[str],
             recovery_policy: dict[str, Any],
             resolved_inputs: dict[str, Any],
-            content_hash: str,
+            content_hash: str | None = None,
             verify_cmd: str | None = None,
             verify_timeout_seconds: int | None = None,
         ) -> dict[str, object]:
-            """Create/update a plan using version 0 or the current version and an octopus_hash digest."""
+            """Create/update a plan; calculate its content hash when omitted."""
             return await self._guarded(
                 "octopus_plan_upsert",
                 self._plan_upsert,
@@ -539,11 +574,11 @@ class OctopusPlugin(CaoPlugin):
             session_id: str,
             task_id: str,
             plan_id: str,
-            content_hash: str,
             payload: dict[str, Any],
+            content_hash: str | None = None,
             parent_task_id: str | None = None,
         ) -> dict[str, object]:
-            """Create a task with a payload digest from octopus_hash; include session_id and task_id in CAO assign."""
+            """Create a task; hash its JSON payload when content_hash is omitted."""
             return await self._guarded(
                 "octopus_task_create",
                 self._task_create,
@@ -652,9 +687,7 @@ class OctopusPlugin(CaoPlugin):
         @mcp.tool()
         async def octopus_hash(input: Any) -> dict[str, object]:
             """Generate a SHA-256 hash of a JSON value for use as content_hash in Octopus tools."""
-            digest = hashlib.sha256(
-                json.dumps(input, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
+            digest = _content_digest(input)
             return errors.success({"content_hash": digest, "length": len(digest)})
 
     # ------------------------------------------------------------------ dispatch
@@ -757,6 +790,60 @@ class OctopusPlugin(CaoPlugin):
 
     # ------------------------------------------------------------------ handlers
 
+    async def _workspace_start(
+        self, repo: Repository, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        working_directory, failure = await self._terminal_working_directory(repo)
+        if failure:
+            return failure
+        paths = arguments.get("paths")
+        if paths is None:
+            paths = []
+        if not isinstance(paths, list):
+            return errors.error("invalid_input", "paths must be a list of relative file paths")
+        if not isinstance(arguments.get("prepare"), bool):
+            return errors.error("invalid_input", "prepare must be a boolean")
+        try:
+            if arguments["prepare"]:
+                result = await asyncio.to_thread(
+                    create_initial_commit,
+                    working_directory,
+                    paths,
+                    arguments["message"],
+                    "Octopus Supervisor",
+                    "octopus@localhost",
+                )
+            else:
+                if paths:
+                    return errors.error("invalid_input", "paths require prepare=true")
+                result = None
+            repository = await asyncio.to_thread(
+                ensure_repository if arguments["prepare"] else inspect_repository,
+                working_directory,
+            )
+        except WorktreeError as exc:
+            return errors.error("invalid_input", str(exc))
+        return errors.success({
+            "session_id": repo.session,
+            "working_directory": working_directory,
+            "repository_root": str(repository.root) if repository else working_directory,
+            "head_commit": repository.head_commit if repository else None,
+            "branch": repository.branch_name if repository else None,
+            "prepared": result,
+            "next_action": "create_plan" if repository and repository.head_commit else "prepare_repository",
+        })
+
+    @staticmethod
+    def _missing_initial_commit(repository: Any) -> dict[str, Any]:
+        result = errors.error(
+            "invalid_input",
+            f"repository at {repository.root} has no initial commit; call "
+            "octopus_repository_prepare with paths: [] or octopus_workspace_start",
+        )
+        result["error"]["repository_root"] = str(repository.root)
+        result["error"]["next_action"] = "prepare_repository"
+        return result
+
     async def _terminal_working_directory(
         self, repo: Repository
     ) -> tuple[str | None, dict[str, Any] | None]:
@@ -818,11 +905,7 @@ class OctopusPlugin(CaoPlugin):
             return errors.error("invalid_input", str(exc))
 
         if repository.head_commit is None:
-            return errors.error(
-                "invalid_input",
-                "repository has no initial commit; create it with "
-                "octopus_repository_prepare before starting tasks",
-            )
+            return self._missing_initial_commit(repository)
 
         task = await repo.task_get(task_id)
         if task is None:
@@ -1028,11 +1111,7 @@ class OctopusPlugin(CaoPlugin):
         except WorktreeError as exc:
             return errors.error("invalid_input", str(exc))
         if repository.head_commit is None:
-            return errors.error(
-                "invalid_input",
-                "repository has no initial commit; create it with "
-                "octopus_repository_prepare before starting tasks",
-            )
+            return self._missing_initial_commit(repository)
         try:
             edit_intents = self._parse_edit_intents(task.get("payload"))
         except WorktreeError as exc:
@@ -1610,9 +1689,12 @@ class OctopusPlugin(CaoPlugin):
                 "invalid_input",
                 "task worktree branch or HEAD changed outside the Octopus worktree tools",
             )
-        if not worktree.clean:
+        blockers = integration_blockers(worktree.status)
+        if blockers:
             return errors.error(
-                "invalid_input", "task worktree must be clean before conflict checking"
+                "invalid_input",
+                "task worktree has uncommitted files before conflict checking: "
+                + ", ".join(blockers[:5]),
             )
         try:
             repository = await asyncio.to_thread(ensure_repository, record["repository_root"])
@@ -1733,8 +1815,13 @@ class OctopusPlugin(CaoPlugin):
                     "invalid_input",
                     "task worktree branch or HEAD changed outside the Octopus worktree tools",
                 )
-            if not worktree.clean:
-                return errors.error("invalid_input", "task worktree must be clean before integration")
+            blockers = integration_blockers(worktree.status)
+            if blockers:
+                return errors.error(
+                    "invalid_input",
+                    "task worktree has uncommitted files before integration: "
+                    + ", ".join(blockers[:5]),
+                )
             repository = await asyncio.to_thread(
                 ensure_repository, record["repository_root"]
             )
@@ -2098,6 +2185,54 @@ class OctopusPlugin(CaoPlugin):
         data = await repo.status()
         return errors.success(data)
 
+    async def _workflow_summary(
+        self, repo: Repository, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        plan_id = arguments.get("plan_id")
+        if plan_id is not None and (
+            not isinstance(plan_id, str) or not 1 <= len(plan_id) <= 128
+        ):
+            return errors.error("invalid_input", "plan_id must be 1-128 characters")
+        limit = arguments.get("limit", 100)
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
+            return errors.error("invalid_input", "limit must be an integer from 1 to 100")
+        working_directory, failure = await self._terminal_working_directory(repo)
+        if failure:
+            return failure
+        try:
+            repository = await asyncio.to_thread(inspect_repository, working_directory)
+        except WorktreeError as exc:
+            return errors.error("invalid_input", str(exc))
+        if repository is None:
+            return errors.error(
+                "not_found",
+                f"no Git repository at {working_directory}; call octopus_workspace_start",
+            )
+        if plan_id is not None and await repo.plan_get(plan_id) is None:
+            return errors.error("not_found", f"plan {plan_id} not found in this session")
+        tasks = await repo.workflow_tasks(plan_id, limit)
+        worktrees = await repo.workflow_worktrees(
+            plan_id, repository.repository_id, limit
+        )
+        verification = await repo.workflow_verification_failures(plan_id, limit)
+        queue = await repo.edit_integration_queue(repository.repository_id, limit + 1)
+        return errors.success({
+            "session_id": repo.session,
+            "plan_id": plan_id,
+            "repository_root": str(repository.root),
+            "head_commit": repository.head_commit,
+            "task_counts": tasks["counts"],
+            "tasks": tasks["tasks"],
+            "tasks_has_more": tasks["has_more"],
+            "worktrees": worktrees["worktrees"],
+            "worktrees_has_more": worktrees["has_more"],
+            "integration_queue": queue[:limit],
+            "integration_queue_has_more": len(queue) > limit,
+            "conflicts": [item for item in queue[:limit] if item["state"] == "conflicted"],
+            "verification_failures": verification["events"],
+            "verification_failures_has_more": verification["has_more"],
+        })
+
     async def _analytics_log(
         self, repo: Repository, arguments: dict[str, Any]
     ) -> dict[str, Any]:
@@ -2181,6 +2316,20 @@ class OctopusPlugin(CaoPlugin):
     async def _plan_upsert(
         self, repo: Repository, arguments: dict[str, Any]
     ) -> dict[str, Any]:
+        content_hash = arguments.get("content_hash")
+        if content_hash is None:
+            try:
+                content_hash = _content_digest({
+                    "plan_id": arguments["plan_id"],
+                    "run_id": arguments.get("run_id"),
+                    "step_ids": arguments["step_ids"],
+                    "recovery_policy": arguments["recovery_policy"],
+                    "resolved_inputs": arguments["resolved_inputs"],
+                    "verify_cmd": arguments.get("verify_cmd"),
+                    "verify_timeout_seconds": arguments.get("verify_timeout_seconds"),
+                })
+            except (TypeError, ValueError) as exc:
+                return errors.error("invalid_input", f"plan content must be JSON: {exc}")
         data = await repo.plan_upsert(
             arguments["plan_id"],
             arguments.get("run_id"),
@@ -2188,7 +2337,7 @@ class OctopusPlugin(CaoPlugin):
             arguments["step_ids"],
             arguments["recovery_policy"],
             arguments["resolved_inputs"],
-            arguments["content_hash"],
+            content_hash,
             arguments.get("verify_cmd"),
             arguments.get("verify_timeout_seconds"),
         )
@@ -2199,7 +2348,7 @@ class OctopusPlugin(CaoPlugin):
                 "invalid_input",
                 f"plan version conflict for {arguments['plan_id']}; expected_version must match the current version",
             )
-        return errors.success(data)
+        return errors.success({**data, "content_hash": content_hash})
 
     async def _task_list(
         self, repo: Repository, arguments: dict[str, Any]
@@ -2218,10 +2367,16 @@ class OctopusPlugin(CaoPlugin):
     async def _task_create(
         self, repo: Repository, arguments: dict[str, Any]
     ) -> dict[str, Any]:
+        content_hash = arguments.get("content_hash")
+        if content_hash is None:
+            try:
+                content_hash = _content_digest(arguments["payload"])
+            except (TypeError, ValueError) as exc:
+                return errors.error("invalid_input", f"task payload must be JSON: {exc}")
         data = await repo.task_create(
             arguments["task_id"],
             arguments["plan_id"],
-            arguments["content_hash"],
+            content_hash,
             arguments["payload"],
             arguments.get("parent_task_id"),
         )

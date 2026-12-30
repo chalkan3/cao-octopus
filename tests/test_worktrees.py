@@ -13,6 +13,7 @@ from cao_octopus.worktrees import (
     file_blob_hash,
     integrate_worktree_branch,
     inspect_worktree,
+    integration_blockers,
     patch_hash,
     remove_clean_worktree,
     worktree_identity,
@@ -46,6 +47,37 @@ def test_repository_prepare_initializes_and_commits_only_explicit_paths(tmp_path
         "app.py"
     ]
     assert "notes.txt" in repo.untracked_files
+
+
+def test_repository_prepare_accepts_empty_paths_without_staging_files(tmp_path):
+    (tmp_path / "app.py").write_text("print('server')\n", encoding="utf-8")
+
+    result = create_initial_commit(
+        tmp_path, [], "initialize repository", "Octopus", "octopus@localhost"
+    )
+
+    repo = Repo(tmp_path)
+    assert result["created"] is True
+    assert result["paths"] == []
+    assert repo.head.commit.hexsha == result["head_commit"]
+    assert list(repo.head.commit.tree.traverse()) == []
+    assert repo.untracked_files == ["app.py"]
+
+
+def test_repository_prepare_initializes_terminal_directory_not_parent_repo(tmp_path):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    parent_repo = Repo.init(parent)
+    working_directory = parent / "server"
+    working_directory.mkdir()
+
+    result = create_initial_commit(
+        working_directory, [], "initialize server", "Octopus", "octopus@localhost"
+    )
+
+    assert result["repository_root"] == str(working_directory)
+    assert Repo(working_directory, search_parent_directories=False).head.commit.hexsha == result["head_commit"]
+    assert not parent_repo.head.is_valid()
 
 
 def test_repository_prepare_does_not_make_a_second_implicit_commit(tmp_path):
@@ -114,6 +146,18 @@ def test_cleanup_preserves_dirty_worktree(tmp_path):
 
     assert (created.path / "untracked.txt").read_text(encoding="utf-8") == "preserve\n"
     assert inspect_worktree(created.path).clean is False
+
+
+def test_integration_blockers_ignore_caches_but_preserve_source_changes():
+    status = (
+        "?? __pycache__/test_webserver.cpython-314.pyc\n"
+        "?? .pytest_cache/v/cache/nodeids\n"
+        "!! .venv/lib/site-packages/module.py\n"
+        " M server.py\n"
+        "?? notes.txt\n"
+    )
+
+    assert integration_blockers(status) == [" M server.py", "?? notes.txt"]
 
 
 def test_base_file_and_patch_hashes_are_stable_and_content_based(tmp_path):

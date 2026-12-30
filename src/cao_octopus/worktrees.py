@@ -5,7 +5,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable
 
 from git import Actor, Repo
@@ -173,15 +173,15 @@ def integrate_worktree_branch(
     }
 
 
-def ensure_repository(directory: str | Path) -> RepositoryInfo:
+def inspect_repository(directory: str | Path) -> RepositoryInfo | None:
     path = Path(directory).expanduser().resolve()
     if not path.is_dir():
         raise WorktreeError(f"working directory is not an existing directory: {path}")
 
     try:
-        repo = Repo(path, search_parent_directories=True)
+        repo = Repo(path, search_parent_directories=False)
     except (InvalidGitRepositoryError, NoSuchPathError):
-        repo = Repo.init(path)
+        return None
 
     if repo.bare or repo.working_tree_dir is None:
         raise WorktreeError("bare Git repositories are not supported")
@@ -191,11 +191,19 @@ def ensure_repository(directory: str | Path) -> RepositoryInfo:
     return RepositoryInfo(root, _digest(str(root)), head, branch)
 
 
+def ensure_repository(directory: str | Path) -> RepositoryInfo:
+    info = inspect_repository(directory)
+    if info is not None:
+        return info
+    path = Path(directory).expanduser().resolve()
+    Repo.init(path)
+    created = inspect_repository(path)
+    assert created is not None
+    return created
+
+
 def _validate_paths(root: Path, paths: Iterable[str]) -> list[str]:
     values = list(paths)
-    if not values:
-        raise WorktreeError("at least one explicit relative file path is required")
-
     result: list[str] = []
     for value in values:
         relative_path = normalize_repo_path(value)
@@ -326,6 +334,21 @@ def inspect_worktree(path: str | Path) -> WorktreeInfo:
     )
 
 
+def integration_blockers(status: str) -> list[str]:
+    """Keep generated test artifacts from blocking an otherwise committed branch."""
+    blockers: list[str] = []
+    for line in status.splitlines():
+        kind, path = line[:2], line[3:]
+        if kind == "!!":
+            continue
+        if kind == "??":
+            parts = PurePosixPath(path).parts
+            if ("__pycache__" in parts and path.endswith(".pyc")) or ".pytest_cache" in parts:
+                continue
+        blockers.append(line)
+    return blockers
+
+
 def commit_worktree_paths(
     path: str | Path,
     paths: Iterable[str],
@@ -340,6 +363,8 @@ def commit_worktree_paths(
     if not repo.head.is_valid():
         raise WorktreeError("task worktree has no initial commit")
     relative_paths = _validate_paths(root, paths)
+    if not relative_paths:
+        raise WorktreeError("at least one explicit relative file path is required")
 
     staged = {item.a_path for item in repo.index.diff("HEAD")}
     staged.update(item.a_path for item in repo.index.diff(None))
