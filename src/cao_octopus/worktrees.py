@@ -349,6 +349,30 @@ def integration_blockers(status: str) -> list[str]:
     return blockers
 
 
+def classify_integration_queue(
+    repository_root: str | Path, claims: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    """Identify claims that still belong to an integrable branch and task attempt."""
+    repo = Repo(Path(repository_root).expanduser().resolve(), search_parent_directories=False)
+    heads = {head.name: head.commit.hexsha for head in repo.heads}
+    classified = []
+    for claim in claims:
+        reason = None
+        if "task_status" in claim:
+            if claim["task_status"] != "succeeded":
+                reason = "task_not_succeeded"
+            elif claim["task_attempts"] != claim["attempt"]:
+                reason = "superseded_attempt"
+            elif claim["worktree_state"] != "ready":
+                reason = "worktree_not_ready"
+            elif claim["worktree_branch"] != claim["branch"]:
+                reason = "branch_mismatch"
+            elif heads.get(str(claim["branch"])) != claim["worktree_head"]:
+                reason = "branch_missing_or_changed"
+        classified.append({**claim, "eligible": reason is None, "skip_reason": reason})
+    return classified
+
+
 def commit_worktree_paths(
     path: str | Path,
     paths: Iterable[str],

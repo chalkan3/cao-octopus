@@ -270,6 +270,42 @@ def test_integration_still_rejects_uncommitted_source_change(tmp_path, monkeypat
     assert " M app.py" in result["error"]["message"]
 
 
+def test_integration_skips_orphaned_claim_from_previous_repository(tmp_path, monkeypatch):
+    repo_path = _make_repo(tmp_path)
+    head_commit, target_branch = _create_branch(
+        repo_path, "task-branch", "amount = 200\n"
+    )
+    fake = FakeRepository(default_branch=target_branch)
+
+    async def queue(_repository_id, _limit=100):
+        return [
+            {"same_session": False, "task_id": "old-task", "attempt": 1,
+             "session_ref": "old", "branch": "removed-branch",
+             "task_status": "succeeded", "task_attempts": 1,
+             "worktree_head": "a" * 40, "worktree_branch": "removed-branch",
+             "worktree_state": "ready"},
+            {"same_session": True, "task_id": "task-1", "attempt": 1,
+             "session_ref": fake.session, "branch": "task-branch",
+             "task_status": "succeeded", "task_attempts": 1,
+             "worktree_head": head_commit, "worktree_branch": "task-branch",
+             "worktree_state": "ready"},
+        ]
+
+    fake.edit_integration_queue = queue
+    monkeypatch.setattr(
+        "cao_octopus.plugin.integrate_worktree_branch",
+        lambda *_args: {"merged": True, "conflicted": False,
+                        "conflict_paths": [], "head_commit": head_commit},
+    )
+
+    result = asyncio.run(_run_integrate(
+        OctopusPlugin(), fake, repo_path, tmp_path / "worktree",
+        target_branch, "task-branch", head_commit, monkeypatch,
+    ))
+
+    assert result["ok"] is True
+
+
 def test_gate_passes_and_merge_proceeds(tmp_path, monkeypatch):
     """(b) Gate passes and the real merge happens."""
     repo_path = _make_repo(tmp_path)

@@ -14,6 +14,7 @@ from cao_octopus.worktrees import (
     integrate_worktree_branch,
     inspect_worktree,
     integration_blockers,
+    classify_integration_queue,
     patch_hash,
     remove_clean_worktree,
     worktree_identity,
@@ -158,6 +159,28 @@ def test_integration_blockers_ignore_caches_but_preserve_source_changes():
     )
 
     assert integration_blockers(status) == [" M server.py", "?? notes.txt"]
+
+
+def test_integration_queue_skips_orphaned_and_failed_claims(tmp_path):
+    head = _baseline(tmp_path)
+    Repo(tmp_path).create_head("current-task")
+    base = {
+        "task_id": "current", "attempt": 1, "branch": "current-task",
+        "task_status": "succeeded", "task_attempts": 1,
+        "worktree_head": head, "worktree_branch": "current-task",
+        "worktree_state": "ready",
+    }
+
+    queue = classify_integration_queue(tmp_path, [
+        {**base, "task_id": "orphaned", "branch": "removed-task",
+         "worktree_branch": "removed-task"},
+        {**base, "task_id": "failed", "task_status": "verification_failed"},
+        base,
+    ])
+
+    assert [item["eligible"] for item in queue] == [False, False, True]
+    assert queue[0]["skip_reason"] == "branch_missing_or_changed"
+    assert queue[1]["skip_reason"] == "task_not_succeeded"
 
 
 def test_base_file_and_patch_hashes_are_stable_and_content_based(tmp_path):

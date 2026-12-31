@@ -1035,12 +1035,22 @@ class Repository:
             async with conn.cursor(aiomysql.DictCursor) as cur:
                 await cur.execute(
                     """
-                    SELECT session_id, claim_id, task_id, attempt, file_path, scope,
-                           owner, branch_name, state, ready_at, patch_sha
-                    FROM edit_claims
-                    WHERE repository_id = %s
-                      AND state IN ('ready_to_merge', 'conflicted', 'integrating')
-                    ORDER BY ready_at, claim_id
+                    SELECT c.session_id, c.claim_id, c.task_id, c.attempt,
+                           c.file_path, c.scope, c.owner, c.branch_name,
+                           c.state, c.ready_at, c.patch_sha,
+                           t.status AS task_status, t.attempts AS task_attempts,
+                           w.head_commit AS worktree_head,
+                           w.branch_name AS worktree_branch,
+                           w.state AS worktree_state
+                    FROM edit_claims c
+                    LEFT JOIN tasks t
+                      ON t.session_id = c.session_id AND t.task_id = c.task_id
+                    LEFT JOIN worktrees w
+                      ON w.session_id = c.session_id AND w.task_id = c.task_id
+                     AND w.attempt = c.attempt
+                    WHERE c.repository_id = %s
+                      AND c.state IN ('ready_to_merge', 'conflicted', 'integrating')
+                    ORDER BY c.ready_at, c.claim_id
                     LIMIT %s
                     """,
                     (repository_id, n),
@@ -1060,6 +1070,11 @@ class Repository:
                 "state": row["state"],
                 "ready_at": row["ready_at"],
                 "patch_sha": row["patch_sha"],
+                "task_status": row["task_status"],
+                "task_attempts": row["task_attempts"],
+                "worktree_head": row["worktree_head"],
+                "worktree_branch": row["worktree_branch"],
+                "worktree_state": row["worktree_state"],
             }
             for row in rows
         ]

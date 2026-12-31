@@ -42,6 +42,7 @@ from .worktrees import (
     inspect_repository,
     inspect_worktree,
     integration_blockers,
+    classify_integration_queue,
     check_merge_conflicts,
     file_blob_hash,
     integrate_worktree_branch,
@@ -1773,10 +1774,23 @@ class OctopusPlugin(CaoPlugin):
         )
         if record is None:
             return errors.error("not_found", "task worktree is not registered")
-        queue = await repo.edit_integration_queue(
-            record["repository_id"], int(arguments.get("limit", 100))
+        queue = await self._classified_integration_queue(
+            repo, record, int(arguments.get("limit", 100))
         )
-        return errors.success({"repository_id": record["repository_id"], "queue": queue})
+        next_eligible = next((item for item in queue if item["eligible"]), None)
+        return errors.success({
+            "repository_id": record["repository_id"],
+            "queue": queue,
+            "next_eligible": next_eligible,
+        })
+
+    async def _classified_integration_queue(
+        self, repo: Repository, record: dict[str, Any], limit: int
+    ) -> list[dict[str, Any]]:
+        claims = await repo.edit_integration_queue(record["repository_id"], limit)
+        return await asyncio.to_thread(
+            classify_integration_queue, record["repository_root"], claims
+        )
 
     async def _worktree_integrate(
         self, repo: Repository, arguments: dict[str, Any]
@@ -1974,8 +1988,8 @@ class OctopusPlugin(CaoPlugin):
         )
         if not ready:
             return errors.error("conflict", "edit claim state changed before integration")
-        queue = await repo.edit_integration_queue(record["repository_id"], 500)
-        first = queue[0] if queue else None
+        queue = await self._classified_integration_queue(repo, record, 500)
+        first = next((item for item in queue if item["eligible"]), None)
         if (
             first is None
             or not first["same_session"]
@@ -2004,8 +2018,8 @@ class OctopusPlugin(CaoPlugin):
         outcome: dict[str, Any] | None = None
         released = False
         try:
-            queue = await repo.edit_integration_queue(record["repository_id"], 500)
-            first = queue[0] if queue else None
+            queue = await self._classified_integration_queue(repo, record, 500)
+            first = next((item for item in queue if item["eligible"]), None)
             if (
                 first is None
                 or not first["same_session"]
@@ -2215,7 +2229,10 @@ class OctopusPlugin(CaoPlugin):
             plan_id, repository.repository_id, limit
         )
         verification = await repo.workflow_verification_failures(plan_id, limit)
-        queue = await repo.edit_integration_queue(repository.repository_id, limit + 1)
+        queue_rows = await repo.edit_integration_queue(repository.repository_id, limit + 1)
+        queue = await asyncio.to_thread(
+            classify_integration_queue, repository.root, queue_rows
+        )
         return errors.success({
             "session_id": repo.session,
             "plan_id": plan_id,
@@ -2228,7 +2245,11 @@ class OctopusPlugin(CaoPlugin):
             "worktrees_has_more": worktrees["has_more"],
             "integration_queue": queue[:limit],
             "integration_queue_has_more": len(queue) > limit,
-            "conflicts": [item for item in queue[:limit] if item["state"] == "conflicted"],
+            "next_eligible": next((item for item in queue if item["eligible"]), None),
+            "conflicts": [
+                item for item in queue[:limit]
+                if item["eligible"] and item["state"] == "conflicted"
+            ],
             "verification_failures": verification["events"],
             "verification_failures_has_more": verification["has_more"],
         })

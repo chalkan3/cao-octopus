@@ -81,6 +81,9 @@ Integration accepts worktrees containing only ignored files or generated Python
 test caches (`__pycache__/*.pyc` and `.pytest_cache/`). It still rejects tracked
 changes and other untracked files, reporting the paths that block integration.
 Cleanup remains conservative and preserves worktrees containing any files.
+The integration queue marks claims from failed or superseded task attempts and
+missing or changed branches as ineligible. These claims remain visible for
+diagnosis but do not block the next valid branch in FIFO order.
 
 ## Architecture
 
